@@ -13,7 +13,9 @@ use webrtc::data_channel::DataChannel;
 
 use crate::config::CONFIG_DIR;
 
-pub const LOCAL_FILE_CHUNK_SIZE: usize = 4096;
+/// Per-message read size for DC / local-file downloads. Kept at or under the
+/// webrtc-rs / RFC 8841 default SCTP `max-message-size` (64 KiB).
+pub const LOCAL_FILE_CHUNK_SIZE: usize = 64 * 1024;
 
 /// Inclusive byte range `[start, end]` within `[0, file_size - 1]`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -312,6 +314,9 @@ pub async fn open_local_file_reader(
 }
 
 /// Cooperative backpressure on RTCDataChannel SCTP send queue.
+///
+/// Effective only when the PeerConnection was built with a finite
+/// `data_channel_send_buffer_limit` (see `DATA_CHANNEL_SEND_BUFFER_LIMIT`).
 pub struct DataChannelBackpressure;
 
 impl DataChannelBackpressure {
@@ -319,7 +324,9 @@ impl DataChannelBackpressure {
         Arc::new(Self)
     }
 
-    pub async fn wait_writable(&self, channel: &Arc<dyn DataChannel>) {
-        let _ = channel.writable().await;
+    /// Blocks until outstanding send bytes are below the PC send-buffer limit.
+    /// Returns `Err` when the channel/PC is closing or `writable()` fails.
+    pub async fn wait_writable(&self, channel: &Arc<dyn DataChannel>) -> Result<()> {
+        channel.writable().await.map_err(|e| anyhow!(e))
     }
 }

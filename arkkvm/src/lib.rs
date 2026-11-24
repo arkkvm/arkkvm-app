@@ -12,6 +12,7 @@ pub mod audio;
 pub mod cloud;
 pub mod config;
 pub mod control_lease;
+pub mod error;
 pub mod hardware;
 pub mod jsonrpc;
 pub mod module;
@@ -32,5 +33,4 @@ pub mod zenoh_bus;
 pub mod plugin;
 pub mod process_spawn;
 pub mod proto;
-
 pub use session::SessionRole;

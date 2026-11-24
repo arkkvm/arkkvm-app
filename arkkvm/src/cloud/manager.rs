@@ -6,7 +6,7 @@ use anyhow::{Result, anyhow};
 use base64::Engine;
 use reqwest::{Client, StatusCode};
 use rsa::pkcs8::DecodePublicKey;
-use rsa::rand_core::OsRng;
+use rsa::rand_core::{OsRng, RngCore};
 use rsa::sha2::{Digest, Sha256};
 use rsa::{Oaep, RsaPublicKey};
 use salvo::http::HeaderValue;
@@ -18,6 +18,7 @@ use super::types::{
     TokenExchangeResponse,
 };
 use super::websocket::CloudWebSocketClient;
+use crate::error::{AppError, ErrorCode};
 use crate::cloud::{OtaInfo, websocket};
 use crate::config::get_config_manager;
 use crate::config::types::CLOUD_API_URL;
@@ -99,7 +100,14 @@ impl ReconnectGate {
 }
 
 /// Cloud manager handling cloud connections and device registration
+struct PendingBinding {
+    request_id: String,
+    verifier: String,
+    cloud_api: String,
+    deadline: Instant,
+}
 pub struct CloudManager {
+    pending_binding: tokio::sync::Mutex<Option<PendingBinding>>,
     state: AtomicU8,
     reconnect_gate: std::sync::Mutex<ReconnectGate>,
 }
@@ -113,6 +121,7 @@ impl Default for CloudManager {
 impl CloudManager {
     pub fn new() -> Self {
         Self {
+            pending_binding: tokio::sync::Mutex::new(None),
             state: AtomicU8::new(CloudConnectionState::NotConfigured as u8),
             reconnect_gate: std::sync::Mutex::new(ReconnectGate::default()),
         }
@@ -176,6 +185,31 @@ impl CloudManager {
         }
     }
 
+    /// Called only through the authenticated, CSRF-protected local endpoint.
+    pub async fn create_binding_request(&self, callback: &str) -> Result<serde_json::Value> {
+        let mut pending = self.pending_binding.lock().await;
+        let cfg = get_config_manager().get().await;
+        let cloud = reqwest::Url::parse(&cfg.cloud_url)?;
+        if cloud.scheme() != "https" || !cloud.username().is_empty() || cloud.password().is_some() {
+            return Err(anyhow!("HTTPS cloud required"));
+        }
+        if cfg.cloud_token.is_some() { return Err(anyhow!("Unbind the device first")); }
+        let mut bytes = [0u8;32];
+        OsRng.try_fill_bytes(&mut bytes).map_err(|_| anyhow!("Random source unavailable"))?;
+        let verifier = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes);
+        let challenge = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
+        let deadline = Instant::now() + Duration::from_secs(300);
+        let response = Client::builder().redirect(reqwest::redirect::Policy::none()).build()?
+            .post(format!("{}/device-bindings", cfg.cloud_url.trim_end_matches('/')))
+            .json(&serde_json::json!({"deviceId":cfg.device_id,"deviceReturnTo":callback,"challenge":challenge}))
+            .timeout(super::CLOUD_API_REQUEST_TIMEOUT).send().await?;
+        if !response.status().is_success() { return Err(anyhow!("Binding request rejected")); }
+        let body: serde_json::Value = response.json().await?;
+        let request_id = body["data"]["requestId"].as_str().filter(|id| id.len()==64).ok_or_else(|| anyhow!("Invalid binding response"))?.to_string();
+        *pending = Some(PendingBinding {request_id:request_id.clone(), verifier, cloud_api:cfg.cloud_url, deadline});
+        Ok(serde_json::json!({"requestId":request_id,"expiresIn":300}))
+    }
+
     /// Register device with cloud.
     ///
     /// De-providerized (doc auth-analysis/05 §2): no IdP verification — the
@@ -188,17 +222,19 @@ impl CloudManager {
         let config_manager = get_config_manager();
         let cfg = config_manager.get().await;
 
-        let cloud_api = if !cfg.cloud_url.is_empty() {
-            cfg.cloud_url.clone()
-        } else if !req.cloud_api.is_empty() {
-            req.cloud_api.clone()
-        } else {
-            anyhow::bail!("Cloud URL is not configured");
-        };
-
-        // Exchange temporary token for permanent auth token. Cloud TLS response
-        // is the authorization assertion; firmware does not verify IdP tokens.
-        let token_resp = self.exchange_temp_token(&req.token, &cloud_api).await?;
+        let mut pending = self.pending_binding.lock().await;
+        let binding = pending.as_ref().ok_or_else(|| AppError::new(ErrorCode::CloudBindingRequestMissing))?;
+        if binding.request_id != req.request_id {
+            return Err(AppError::new(ErrorCode::CloudBindingRequestMismatch).into());
+        }
+        if Instant::now() >= binding.deadline {
+            return Err(AppError::new(ErrorCode::CloudBindingRequestExpired).into());
+        }
+        if cfg.cloud_url != binding.cloud_api {
+            return Err(AppError::new(ErrorCode::CloudBindingCloudChanged).into());
+        }
+        let cloud_api = binding.cloud_api.clone();
+        let token_resp = self.exchange_temp_token(&req.token, &cloud_api, &binding.request_id, &binding.verifier).await?;
         info!("Token exchange successful");
 
         // 2. Update configuration
@@ -217,6 +253,9 @@ impl CloudManager {
             })
             .await?;
 
+        if let Some(binding) = pending.as_mut() {
+            binding.deadline = binding.deadline.min(Instant::now() + Duration::from_secs(60));
+        }
         info!("Cloud device registration completed successfully");
 
         // trigger cloud connect on the shared manager
@@ -231,11 +270,13 @@ impl CloudManager {
         let config = config_manager.get().await;
 
         if config.cloud_token.is_none() || config.cloud_url.is_empty() {
-            return Err(anyhow!("Cloud token or URL is not set"));
+            return Err(AppError::new(ErrorCode::CloudNotConfigured)
+                .with_message("Cloud token or URL is not set")
+                .into());
         }
 
         let client = Client::new();
-        let token = config.cloud_token.as_ref().ok_or_else(|| anyhow!("Cloud token is not set"))?;
+        let token = config.cloud_token.as_ref().ok_or_else(|| AppError::new(ErrorCode::CloudNotConfigured).with_message("Cloud token is not set"))?;
         let response = client
             .delete(format!("{}/devices/{}", config.cloud_url, config.device_id))
             .header("Authorization", format!("Bearer {}", token))
@@ -258,17 +299,13 @@ impl CloudManager {
             self.disconnect_from_cloud().await;
             Ok(())
         } else {
-            Err(anyhow!("Deregister request failed with status: {}", response.status()))
+            Err(AppError::new(ErrorCode::CloudDeregisterFailed).with_message(format!("Deregister request failed with status: {}", response.status())).into())
         }
     }
 
     pub async fn get_ota_info(&self, os_version: &str, app_version: &str) -> Result<OtaInfo> {
         let config_manager = get_config_manager();
         let config = config_manager.get().await;
-
-        // if config.cloud_url.is_empty() {
-        //     return Err(anyhow!("Cloud token or URL is not set"));
-        // }
 
         let device_id_enc = encrypt_device_id_rsa(&config.device_id)?;
         let response = match Client::new()
@@ -374,7 +411,9 @@ impl CloudManager {
             };
 
             if !response.status().is_success() && response.status().as_u16() != 206 {
-                return Err(anyhow!("Download file failed: HTTP {}", response.status()));
+                return Err(AppError::new(ErrorCode::OtaDownloadFailed)
+                    .with_message(format!("Download file failed: HTTP {}", response.status()))
+                    .into());
             }
 
             let mut stream = response.bytes_stream();
@@ -431,7 +470,9 @@ impl CloudManager {
                 warn!("Download incomplete: {}/{}, retrying...", downloaded, total_size);
                 retry_count += 1;
                 if retry_count > MAX_RETRIES {
-                    return Err(anyhow!("Download incomplete after {} retries", MAX_RETRIES));
+                    return Err(AppError::new(ErrorCode::OtaDownloadFailed)
+                    .with_message(format!("Download incomplete after {} retries", MAX_RETRIES))
+                    .into());
                 }
                 tokio::time::sleep(Duration::from_secs(5)).await;
                 continue;
@@ -589,9 +630,11 @@ impl CloudManager {
         &self,
         temp_token: &str,
         cloud_api: &str,
+        request_id: &str,
+        verifier: &str,
     ) -> Result<TokenExchangeResponse> {
-        let client = Client::new();
-        let payload = TokenExchangeRequest { temp_token: temp_token.to_string() };
+        let client = Client::builder().redirect(reqwest::redirect::Policy::none()).build()?;
+        let payload = TokenExchangeRequest { temp_token: temp_token.to_string(), request_id: request_id.to_string(), code_verifier: verifier.to_string() };
 
         let response = client
             .post(format!("{}/devices/token", cloud_api))
@@ -682,6 +725,7 @@ impl CloudManager {
         if let Err(e) = websocket::cloud_ws_close().await {
             error!("Failed to disconnect from cloud: {}", e);
         }
+        websocket::close_all_cloud_sessions().await;
     }
 
     pub async fn get_web_version_info() -> Result<String> {

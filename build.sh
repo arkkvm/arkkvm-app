@@ -45,15 +45,16 @@ if bindgen --version &>/dev/null; then :; else
 fi
 
 export OPUS_LIB_DIR=$PWD/../opus-1.5.1/lib
+# export BUILDKIT_ROOT="/opt/jetkvm-native-buildkit"
 export BUILDKIT_ROOT="$(realpath $PWD/../arm-rockchip830-linux-uclibcgnueabihf)"
 export CARGO_TARGET_ARMV7_UNKNOWN_LINUX_UCLIBCEABIHF_LINKER="$BUILDKIT_ROOT/bin/arm-rockchip830-linux-uclibcgnueabihf-gcc"
 
 if [[ "$DEV_CHANNEL" == "1" ]]; then
     echo "[ArkKVM App] Building for development channel"
-    cargo build -Z build-std --bin arkkvm_app --bin arkkvm_usb --features env_dev --release --target armv7-unknown-linux-uclibceabihf
+    cargo build -Z build-std --bin arkkvm_app --bin arkkvm_usb --bin arkkvm_klogd --features env_dev,monitor --release --target armv7-unknown-linux-uclibceabihf
 else
     echo "[ArkKVM App] Building for production channel"
-    cargo build -Z build-std --bin arkkvm_app --bin arkkvm_usb --release --target armv7-unknown-linux-uclibceabihf
+    cargo build -Z build-std --bin arkkvm_app --bin arkkvm_usb --bin arkkvm_klogd --release --target armv7-unknown-linux-uclibceabihf
 fi
 
 echo "[ArkKVM App] Build Completed"

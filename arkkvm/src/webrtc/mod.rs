@@ -37,6 +37,9 @@ use crate::{audio, video};
 
 pub(crate) static MEDIA_LIFECYCLE_LOCK: Lazy<Mutex<()>> = Lazy::new(|| Mutex::new(()));
 const PEER_CONNECTION_CLOSE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+/// Per-DataChannel SCTP send buffer limit. Makes `writable()` / `send()` block once
+/// outstanding bytes reach this watermark (webrtc-rs default is unbounded).
+pub const DATA_CHANNEL_SEND_BUFFER_LIMIT: usize = 256 * 1024;
 
 async fn wait_for_background_cleanup<F, T>(
     cleanup: F,
@@ -76,6 +79,10 @@ pub(crate) async fn close_peer_connection(
 }
 
 pub(crate) async fn close_removed_session(session: Arc<Session>) {
+    // Wake DC poll loops (upload/input/etc.) before PC close so business
+    // finalize/`on_close` is not solely dependent on DataChannel OnClose.
+    // Do not join those tasks and do not inline storage/disk cleanup here.
+    session.cancel_data_channels();
     // Own the terminal lifecycle: stop before/with PC close so Stopping is not
     // solely dependent on DataChannel OnClose delivery timing.
     session.stop_terminal().await;
@@ -334,7 +341,10 @@ impl WebRTCApi {
         config: SessionConfig,
         session_id: String,
     ) -> anyhow::Result<Arc<Session>> {
-        let setting_engine = SettingEngine::default();
+        let mut setting_engine = SettingEngine::default();
+        // Disable webrtc-rs built-in mDNS: its demuxer misclassifies LAN mDNS by
+        // RFC7983 first-byte ranges. Resolve .local candidates via mdns-sd instead.
+        setting_engine.set_multicast_dns_mode(rtc::ice::mdns::MulticastDnsMode::Disabled);
         let mut ice_servers = Vec::new();
 
         info!("Creating new WebRTC session with id: {}", &session_id);
@@ -391,6 +401,7 @@ impl WebRTCApi {
             // reactor/Handle confusion from recent experiments. Re-evaluate vs f4c5f63.
             .with_dedicated_reactor_thread(false)
             .with_udp_addrs(vec!["0.0.0.0:0"])
+            .with_data_channel_send_buffer_limit(DATA_CHANNEL_SEND_BUFFER_LIMIT)
             .build()
             .await?;
         let peer_connection: Arc<dyn PeerConnection> = Arc::new(peer_connection);
@@ -987,6 +998,7 @@ mod tests {
         let pc = PeerConnectionBuilder::new()
             .with_handler(Arc::new(DummyHandler))
             .with_udp_addrs(vec!["127.0.0.1:0"])
+            .with_data_channel_send_buffer_limit(super::DATA_CHANNEL_SEND_BUFFER_LIMIT)
             .build()
             .await
             .expect("peer connection should be created");

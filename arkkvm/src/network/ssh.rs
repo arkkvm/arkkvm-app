@@ -1,12 +1,13 @@
 use std::path::Path;
 
-use anyhow::{Result, anyhow};
+use anyhow::Result;
 use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
 use tracing::{error, info, warn};
 use std::os::unix::fs::PermissionsExt;
 
 use crate::config;
+use crate::error::{AppError, ErrorCode};
 
 // =====================
 // SSH key management
@@ -107,7 +108,7 @@ async fn clear_ssh_key() -> Result<()> {
     if Path::new(&user_ssh_key_file).exists() {
         // Remove file when empty string
         if let Err(e) = tokio::fs::remove_file(&user_ssh_key_file).await {
-            return Err(anyhow!("failed to remove SSH key file: {:?}", e));
+            return Err(AppError::new(ErrorCode::SshKeyRemoveFailed).with_message(format!("failed to remove SSH key file: {:?}", e)).into());
         }
     }
 
@@ -115,7 +116,7 @@ async fn clear_ssh_key() -> Result<()> {
     if Path::new(&ssh_key_file).exists() {
         // Remove file when empty string
         if let Err(e) = tokio::fs::remove_file(&ssh_key_file).await {
-            return Err(anyhow!("failed to remove SSH key file: {:?}", e));
+            return Err(AppError::new(ErrorCode::SshKeyRemoveFailed).with_message(format!("failed to remove SSH key file: {:?}", e)).into());
         }
     }
     Ok(())
@@ -128,14 +129,14 @@ async fn clear_ssh_key() -> Result<()> {
 /// Start sshd
 pub async fn start_sshd() -> Result<()> {
     if !Path::new(SSHD_PATH).exists() {
-        return Err(anyhow!("SSHD init script not found: {}", SSHD_PATH));
+        return Err(AppError::new(ErrorCode::SshdScriptMissing).with_message(format!("SSHD init script not found: {}", SSHD_PATH)).into());
     }
 
     let mut cmd = Command::new(SSHD_PATH);
     cmd.arg("start");
     let output = crate::process_spawn::output(cmd)
         .await
-        .map_err(|e| anyhow!("failed to execute SSHD start command: {:?}", e))?;
+        .map_err(|e| AppError::new(ErrorCode::SshdStartStopFailed).with_message(format!("failed to execute SSHD start command: {:?}", e)))?;
 
     if output.status.success() {
         info!("SSHD service started successfully");
@@ -143,21 +144,21 @@ pub async fn start_sshd() -> Result<()> {
     } else {
         let stderr = String::from_utf8_lossy(&output.stderr);
         error!("Failed to start SSHD service: {}", stderr);
-        Err(anyhow!("SSHD start failed: {}", stderr))
+        Err(AppError::new(ErrorCode::SshdStartStopFailed).with_message(format!("SSHD start failed: {}", stderr)).into())
     }
 }
 
 /// Stop sshd
 pub async fn stop_sshd() -> Result<()> {
     if !Path::new(SSHD_PATH).exists() {
-        return Err(anyhow!("SSHD init script not found: {}", SSHD_PATH));
+        return Err(AppError::new(ErrorCode::SshdScriptMissing).with_message(format!("SSHD init script not found: {}", SSHD_PATH)).into());
     }
 
     let mut cmd = Command::new(SSHD_PATH);
     cmd.arg("stop");
     let output = crate::process_spawn::output(cmd)
         .await
-        .map_err(|e| anyhow!("failed to execute SSHD stop command: {:?}", e))?;
+        .map_err(|e| AppError::new(ErrorCode::SshdStartStopFailed).with_message(format!("failed to execute SSHD stop command: {:?}", e)))?;
 
     if output.status.success() {
         info!("SSHD service stopped successfully");
@@ -165,21 +166,21 @@ pub async fn stop_sshd() -> Result<()> {
     } else {
         let stderr = String::from_utf8_lossy(&output.stderr);
         error!("Failed to stop SSHD service: {}", stderr);
-        Err(anyhow!("SSHD stop failed: {}", stderr))
+        Err(AppError::new(ErrorCode::SshdStartStopFailed).with_message(format!("SSHD stop failed: {}", stderr)).into())
     }
 }
 
 /// Restart sshd
 pub async fn restart_sshd() -> Result<()> {
     if !Path::new(SSHD_PATH).exists() {
-        return Err(anyhow!("SSHD init script not found: {}", SSHD_PATH));
+        return Err(AppError::new(ErrorCode::SshdScriptMissing).with_message(format!("SSHD init script not found: {}", SSHD_PATH)).into());
     }
 
     let mut cmd = Command::new(SSHD_PATH);
     cmd.arg("restart");
     let output = crate::process_spawn::output(cmd)
         .await
-        .map_err(|e| anyhow!("failed to execute SSHD restart command: {:?}", e))?;
+        .map_err(|e| AppError::new(ErrorCode::SshdStartStopFailed).with_message(format!("failed to execute SSHD restart command: {:?}", e)))?;
 
     if output.status.success() {
         info!("SSHD service restarted successfully");
@@ -187,6 +188,6 @@ pub async fn restart_sshd() -> Result<()> {
     } else {
         let stderr = String::from_utf8_lossy(&output.stderr);
         error!("Failed to restart SSHD service: {}", stderr);
-        Err(anyhow!("SSHD restart failed: {}", stderr))
+        Err(AppError::new(ErrorCode::SshdStartStopFailed).with_message(format!("SSHD restart failed: {}", stderr)).into())
     }
 }

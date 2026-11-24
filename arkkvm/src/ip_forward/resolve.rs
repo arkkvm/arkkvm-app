@@ -1,4 +1,4 @@
-//! Resolve forward destination: USB DHCP peer or explicit host.
+//! Resolve forward destination: USB DHCP peer only (explicit host rejected).
 
 use anyhow::{Result, bail};
 use tracing::warn;
@@ -34,26 +34,20 @@ pub fn err_msg(code: IpForwardError, detail: impl AsRef<str>) -> String {
 
 /// Resolve destination host for `startIpForward`.
 ///
-/// - `target == "usb"`: require USB network adapter enabled; pick controlled-host lease
-///   (sole active, or longest-remaining among actives).
-/// - otherwise: use non-empty `host`.
+/// Only `target == "usb"` with empty `host` is allowed. Non-empty `host` and
+/// any other/missing `target` are rejected (`invalid_argument`).
 pub async fn resolve_forward_host(target: Option<&str>, host: Option<&str>) -> Result<String> {
-    let target_usb = target.map(|t| t.eq_ignore_ascii_case("usb")).unwrap_or(false);
     let host = host.map(str::trim).filter(|h| !h.is_empty());
-
-    if target_usb {
-        if host.is_some() {
-            bail!("[invalid_argument] target=usb must not include host; peer IP comes from USB DHCP");
-        }
-        return resolve_usb_peer().await;
+    if host.is_some() {
+        bail!("[invalid_argument] host is not allowed; only target=usb");
     }
 
-    match host {
-        Some(h) => Ok(h.to_string()),
-        None => bail!(
-            "[invalid_argument] either target=usb or a non-empty host is required"
-        ),
+    let target_usb = target.map(|t| t.eq_ignore_ascii_case("usb")).unwrap_or(false);
+    if !target_usb {
+        bail!("[invalid_argument] target must be usb");
     }
+
+    resolve_usb_peer().await
 }
 
 async fn resolve_usb_peer() -> Result<String> {
@@ -73,8 +67,7 @@ async fn resolve_usb_peer() -> Result<String> {
             "{}",
             err_msg(
                 IpForwardError::UsbNetworkDisabled,
-                "USB network adapter is not enabled; enable SSH Forwarding to reach the HDMI-controlled host \
-                 (or use startIpForward with an explicit host after user confirmation)"
+                "USB network adapter is not enabled; enable SSH Forwarding to reach the HDMI-controlled host"
             )
         );
     }
@@ -132,4 +125,35 @@ async fn resolve_usb_peer() -> Result<String> {
     }
 
     Ok(selected.ip.trim().to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::resolve_forward_host;
+
+    #[tokio::test]
+    async fn rejects_non_empty_host() {
+        let err = resolve_forward_host(Some("usb"), Some("192.168.1.50"))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("host is not allowed"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn rejects_missing_or_non_usb_target() {
+        for target in [None, Some(""), Some("lan"), Some("host")] {
+            let err = resolve_forward_host(target, None)
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err.contains("target must be usb"),
+                "target={target:?} unexpected error: {err}"
+            );
+        }
+    }
 }

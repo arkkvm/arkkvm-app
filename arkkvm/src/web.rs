@@ -27,9 +27,9 @@ use crate::config::types::UISwitch;
 use crate::hardware::usb;
 use crate::jsonrpc::handlers;
 use crate::middleware::{
-    self, auth_middleware, authenticated_role_from_depot, csrf_middleware,
-    developer_auth_middleware, public_middleware, role_acl_middleware, security_middleware,
-    AUTH_COOKIE_AGENT, AUTH_COOKIE_USER,
+    self, auth_cookie_name_for_role, auth_middleware, authenticated_role_from_depot,
+    csrf_middleware, developer_auth_middleware, public_middleware, role_acl_middleware,
+    security_middleware,
 };
 use crate::module::rtc_request_params::SettingSwitchParams;
 use crate::services::ft_file;
@@ -354,6 +354,7 @@ async fn init_protected_routes() -> anyhow::Result<Router> {
         .push(Router::with_path("/webrtc/session").post(handle_webrtc_session))
         .push(Router::with_path("/webrtc/signaling/client").get(handle_webrtc_signaling_client))
         // Cloud routes
+        .push(Router::with_path("/cloud/binding/request").post(handle_cloud_binding_request))
         .push(Router::with_path("/cloud/register").post(handle_cloud_register))
         .push(Router::with_path("/cloud/state").get(handle_cloud_status))
         // Device routes
@@ -910,8 +911,42 @@ async fn handle_device_setup(
     }))
 }
 
+// Keep the HTTP error envelope while reusing the RPC business-error contract.
+// Frontends branch on error.data.code, never on the English brief/message.
+fn cloud_binding_error(res: &mut Response, error: crate::error::AppError) -> Json<serde_json::Value> {
+    res.status_code(StatusCode::BAD_REQUEST);
+    let data = error.to_data_json();
+    Json(serde_json::json!({"error": {
+        "code": 400,
+        "name": "Bad Request",
+        "brief": error.message,
+        "data": data,
+    }}))
+}
+
+fn cloud_binding_business_error(error: &anyhow::Error, fallback: crate::error::ErrorCode) -> crate::error::AppError {
+    error.downcast_ref::<crate::error::AppError>().cloned()
+        .unwrap_or_else(|| crate::error::AppError::new(fallback))
+}
+
 #[endpoint]
-async fn handle_cloud_register(req: &mut Request) -> Result<Json<ApiResponse>, StatusError> {
+async fn handle_cloud_binding_request(req: &mut Request, res: &mut Response) -> Result<Json<serde_json::Value>, StatusError> {
+    #[cfg(not(feature = "env_unsafe"))]
+    validate_setup_origin_referer(req)?;
+    #[derive(serde::Deserialize)]
+    struct Input { #[serde(rename="deviceReturnTo")] callback: String }
+    let input: Input = match req.parse_json().await {
+        Ok(input) => input,
+        Err(_) => return Ok(cloud_binding_error(res, crate::error::AppError::new(crate::error::ErrorCode::CloudBindingInvalidRequest))),
+    };
+    match crate::cloud::manager::get_cloud_manager().create_binding_request(&input.callback).await {
+        Ok(result) => Ok(Json(result)),
+        Err(error) => Ok(cloud_binding_error(res, cloud_binding_business_error(&error, crate::error::ErrorCode::CloudBindingRequestFailed))),
+    }
+}
+
+#[endpoint]
+async fn handle_cloud_register(req: &mut Request, res: &mut Response) -> Result<Json<serde_json::Value>, StatusError> {
     #[cfg(not(feature = "env_unsafe"))]
     validate_setup_origin_referer(req)?;
 
@@ -920,21 +955,17 @@ async fn handle_cloud_register(req: &mut Request) -> Result<Json<ApiResponse>, S
 
     let register_req: CloudRegisterRequest = match req.parse_json().await {
         Ok(v) => v,
-        Err(e) => {
-            tracing::warn!("Invalid register JSON: {}", e);
-            let err = StatusError::bad_request();
-            return Err(err.brief("Invalid request body"));
+        Err(_) => {
+            return Ok(cloud_binding_error(res, crate::error::AppError::new(crate::error::ErrorCode::CloudBindingInvalidRequest)));
         }
     };
 
     match cloud_manager.register_device(register_req).await {
-        Ok(_) => Ok(Json(ApiResponse {
-            message: "Cloud registration successful".to_string(),
-            csrf_token: None,
-        })),
+        Ok(_) => Ok(Json(serde_json::json!({"message": "Cloud registration successful"}))),
         Err(e) => {
-            tracing::error!("Cloud registration failed: {}", e);
-            Err(StatusError::bad_request().brief(format!("Cloud registration failed: {}", e)))
+            let business = cloud_binding_business_error(&e, crate::error::ErrorCode::CloudBindingRegisterFailed);
+            tracing::warn!(code = business.code.as_str(), "Cloud registration failed");
+            Ok(cloud_binding_error(res, business))
         }
     }
 }
@@ -2012,37 +2043,38 @@ fn parse_client_type(raw: Option<&str>) -> Result<SessionRole, String> {
     }
 }
 
-fn cookie_name_for_role(role: SessionRole) -> &'static str {
-    match role {
-        SessionRole::User => AUTH_COOKIE_USER,
-        SessionRole::Agent => AUTH_COOKIE_AGENT,
-    }
-}
-
 fn set_token(req: &mut Request, res: &mut Response, role: SessionRole, auth_token: &str) {
     let is_https = middleware::request_is_https(req);
+    let name = auth_cookie_name_for_role(role, is_https);
 
-    // Set auth cookie (7 days expiry, HttpOnly, SameSite)
-    let cookie = Cookie::build((cookie_name_for_role(role), auth_token))
+    // Protocol-specific cookie name: HTTP uses *Http (no Secure); HTTPS keeps authToken* (Secure).
+    let cookie = Cookie::build((name, auth_token))
         .max_age(time::Duration::days(7))
         .path("/")
         .http_only(true)
         .secure(is_https)
         .same_site(SameSite::Strict)
         .build();
-    let set_cookie_auth = cookie.to_string();
-
     res.headers_mut()
-        .append("Set-Cookie", salvo::http::HeaderValue::from_str(&set_cookie_auth).unwrap());
+        .append("Set-Cookie", salvo::http::HeaderValue::from_str(&cookie.to_string()).unwrap());
+
+    // On HTTPS login, expire the HTTP-named cookie only. Do not emit a same-name
+    // non-Secure Max-Age=-1 for authToken* — that can clear the Secure cookie just set.
+    if is_https {
+        append_expired_cookie(res, auth_cookie_name_for_role(role, false), false);
+    }
 }
 
-/// Clear session cookie for a role. Emit both Secure and non-Secure variants so logout works
-/// after HTTP-only or HTTPS-only logins (or switching between them on LAN).
+/// Clear session cookies for a role on both HTTP and HTTPS names.
+/// Each name is expired with the Secure flag matching how it was set (HTTP names never Secure;
+/// HTTPS/legacy names may be Secure or leftover non-Secure).
 fn clear_token(res: &mut Response, role: SessionRole) {
-    let name = cookie_name_for_role(role);
+    let https_name = auth_cookie_name_for_role(role, true);
+    let http_name = auth_cookie_name_for_role(role, false);
     for secure in [false, true] {
-        append_expired_cookie(res, name, secure);
+        append_expired_cookie(res, https_name, secure);
     }
+    append_expired_cookie(res, http_name, false);
 }
 
 /// Expire a session cookie. `secure` must match how the cookie was originally set.

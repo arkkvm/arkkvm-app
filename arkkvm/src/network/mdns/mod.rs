@@ -14,6 +14,7 @@ use tracing::{info, warn};
 use crate::{config as config_module, network};
 
 pub mod config;
+pub mod resolver;
 pub mod server;
 pub mod utils;
 
@@ -23,7 +24,8 @@ const REFRESH_AFTER_NETWORK_MS: u64 = 500;
 static NETWORK_CHANNEL_REFRESH_GENERATION: AtomicU64 = AtomicU64::new(0);
 
 lazy_static::lazy_static! {
-    static ref MDNS: OnceCell<Mdns> = OnceCell::new();
+    /// Process-wide mDNS instance (daemon may run for resolve-only when advertise is off).
+    pub(crate) static ref MDNS: OnceCell<Mdns> = OnceCell::new();
     static ref MDNS_INIT_TASK_RUNNING: AtomicBool = AtomicBool::new(false);
 }
 

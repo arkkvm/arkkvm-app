@@ -158,7 +158,15 @@ fn kill_pty_process_group(child: &Child) {
 }
 
 /// Attach WebTerminal to a DataChannel; returns a Session-owned handle.
-pub(crate) fn attach(data_channel: Arc<dyn DataChannel>, spawn: SpawnSpec) -> TerminalHandle {
+///
+/// `dc_cancel` is a session child token that wakes the DC poll on session
+/// teardown. [`TerminalHandle`]'s own cancel stays independent so `stop()`
+/// cannot cancel other session DataChannels.
+pub(crate) fn attach(
+    data_channel: Arc<dyn DataChannel>,
+    spawn: SpawnSpec,
+    dc_cancel: CancellationToken,
+) -> TerminalHandle {
     let channel_id = data_channel.id();
     let cancel = CancellationToken::new();
     let (cmd_tx, cmd_rx) = mpsc::channel(CMD_QUEUE_CAP);
@@ -191,6 +199,7 @@ pub(crate) fn attach(data_channel: Arc<dyn DataChannel>, spawn: SpawnSpec) -> Te
             on_close: Some(on_close),
             ..Default::default()
         },
+        dc_cancel,
     );
 
     let cancel_boot = cancel.clone();

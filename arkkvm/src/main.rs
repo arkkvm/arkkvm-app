@@ -18,9 +18,6 @@ async fn main() -> anyhow::Result<()> {
         }
     };
 
-    #[cfg(feature = "env_dev")]
-    tokio::spawn(common::kmsg::follow());
-    
     // Print application logo
     common::log::print_logo();
 

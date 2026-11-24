@@ -1,5 +1,5 @@
 [workspace]
-members = ["arkkvm", "crates/rockchip_mpi_sys", "crates/usb_devices", "crates/common"]
+members = ["arkkvm", "crates/rockchip_mpi_sys", "crates/usb_devices", "crates/common", "crates/klogd"]
 exclude = ["rust"]
 resolver = "2"
 
@@ -25,6 +25,7 @@ incremental = false
 [workspace.dependencies]
 common = { path = "crates/common" }
 rockchip_mpi_sys = { path = "crates/rockchip_mpi_sys" }
+rmesg = "1.0.24"
 
 tracing = "0.1.44"
 tracing-subscriber = "0.3.23"

@@ -15,6 +15,7 @@ use webrtc::media_stream::track_local::static_sample::TrackLocalStaticSample;
 use anyhow::anyhow;
 
 use crate::config::get_config_manager;
+use crate::error::{AppError, ErrorCode};
 use crate::jsonrpc::PROCESSOR;
 use crate::hardware::hdmi::HdmiCapture;
 use crate::session::SessionRole;
@@ -371,7 +372,9 @@ pub async fn shutdown_video_pipeline() {
 /// Update video quality dynamically
 pub async fn update_video_quality(quality: f32) -> anyhow::Result<()> {
     if !(0.0..=1.0).contains(&quality) {
-        return Err(anyhow!("Quality must be between 0.0 and 1.0"));
+        return Err(AppError::new(ErrorCode::VideoQualityOutOfRange)
+            .with_message("Quality must be between 0.0 and 1.0")
+            .into());
     }
 
     get_config_manager().set_video_quality(quality).await?;

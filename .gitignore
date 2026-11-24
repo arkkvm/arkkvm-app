@@ -1,7 +1,8 @@
 **/.DS_Store
-
 /target
 /.vscode
+/.codegraph
+/.cursor
 
 mise.toml
 
@@ -9,3 +10,9 @@ arm-rockchip830-linux-uclibcgnueabihf/*
 !arm-rockchip830-linux-uclibcgnueabihf/.gitkeep
 /tmp
 /data
+
+# Local deploy / secrets — do not commit
+crates/device_monitor/arkkvm_monitor*
+# docker cross-check artifacts
+target-docker/
+.serena/

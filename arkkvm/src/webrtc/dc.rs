@@ -9,6 +9,7 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn};
 use webrtc::data_channel::{DataChannel, DataChannelEvent, RTCDataChannelMessage, RTCDataChannelState};
 
@@ -21,8 +22,15 @@ pub struct DcCallbacks {
     pub on_buffered_amount_low: Option<Box<dyn Fn() + Send + Sync + 'static>>,
 }
 
-/// Spawn a background task that drains `channel.poll()` until close/error.
-pub fn spawn_dc_events(channel: Arc<dyn DataChannel>, mut cbs: DcCallbacks) {
+/// Spawn a background task that drains `channel.poll()` until close/error/cancel.
+///
+/// `cancel` should be a per-channel child of the session parent token. Cancel,
+/// OnClose, OnError, and poll end each run `on_close` at most once.
+pub fn spawn_dc_events(
+    channel: Arc<dyn DataChannel>,
+    mut cbs: DcCallbacks,
+    cancel: CancellationToken,
+) {
     tokio::spawn(async move {
         let label = channel
             .label()
@@ -31,40 +39,51 @@ pub fn spawn_dc_events(channel: Arc<dyn DataChannel>, mut cbs: DcCallbacks) {
         let id = channel.id();
         debug!("DC poll loop started label={} id={}", label, id);
 
-        while let Some(event) = channel.poll().await {
-            match event {
-                DataChannelEvent::OnOpen => {
-                    if let Some(cb) = cbs.on_open.take() {
-                        cb();
-                    }
-                }
-                DataChannelEvent::OnMessage(msg) => {
-                    if let Some(ref cb) = cbs.on_message {
-                        cb(msg);
-                    }
-                }
-                DataChannelEvent::OnBufferedAmountLow => {
-                    if let Some(ref cb) = cbs.on_buffered_amount_low {
-                        cb();
-                    }
-                }
-                DataChannelEvent::OnClose | DataChannelEvent::OnClosing => {
-                    if let Some(cb) = cbs.on_close.take() {
-                        cb();
-                    }
+        loop {
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => {
                     break;
                 }
-                DataChannelEvent::OnError => {
-                    warn!("DC error on label={} id={}", label, id);
-                    if let Some(cb) = cbs.on_close.take() {
-                        cb();
+                event = channel.poll() => {
+                    let Some(event) = event else { break };
+                    match event {
+                        DataChannelEvent::OnOpen => {
+                            if let Some(cb) = cbs.on_open.take() {
+                                cb();
+                            }
+                        }
+                        DataChannelEvent::OnMessage(msg) => {
+                            if let Some(ref cb) = cbs.on_message {
+                                cb(msg);
+                            }
+                        }
+                        DataChannelEvent::OnBufferedAmountLow => {
+                            if let Some(ref cb) = cbs.on_buffered_amount_low {
+                                cb();
+                            }
+                        }
+                        DataChannelEvent::OnClose | DataChannelEvent::OnClosing => {
+                            if let Some(cb) = cbs.on_close.take() {
+                                cb();
+                            }
+                            debug!("DC poll loop ended label={} id={}", label, id);
+                            return;
+                        }
+                        DataChannelEvent::OnError => {
+                            warn!("DC error on label={} id={}", label, id);
+                            if let Some(cb) = cbs.on_close.take() {
+                                cb();
+                            }
+                            debug!("DC poll loop ended label={} id={}", label, id);
+                            return;
+                        }
+                        DataChannelEvent::OnBufferedAmountHigh => {}
                     }
-                    break;
                 }
-                DataChannelEvent::OnBufferedAmountHigh => {}
             }
         }
-        // poll() ended without OnClose/OnError — still run close callback once.
+        // Cancelled or poll() ended without OnClose/OnError — still run close once.
         if let Some(cb) = cbs.on_close.take() {
             cb();
         }

@@ -3,7 +3,6 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use anyhow::anyhow;
 use bytes::Bytes;
 use once_cell::sync::Lazy;
 use parking_lot::RwLock as ParkingRwLock;
@@ -13,6 +12,7 @@ use rtc::media::Sample;
 use webrtc::media_stream::track_local::static_sample::TrackLocalStaticSample;
 
 use crate::config::get_config_manager;
+use crate::error::{AppError, ErrorCode};
 use crate::session::SessionRole;
 use crate::zenoh_bus;
 
@@ -97,7 +97,9 @@ pub async fn start_native_audio() -> anyhow::Result<()> {
     let config = get_config_manager();
     if !config.get_emulation_audio_playback().await {
         warn!("Audio playback is disabled");
-        return Err(anyhow!("Audio playback is disabled"));
+        return Err(AppError::new(ErrorCode::AudioPlaybackDisabled)
+            .with_message("Audio playback is disabled")
+            .into());
     }
 
     if AUDIO_RUNNING

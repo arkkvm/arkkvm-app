@@ -16,20 +16,24 @@ use super::{CLOUD_WEBSOCKET_CONNECT_TIMEOUT, WEBSOCKET_LIVENESS_TIMEOUT, WEBSOCK
 use crate::cloud::manager::get_cloud_manager;
 use crate::{common, ota};
 
-// Global write channel for cloud WS
-static CLOUD_WS_TX: tokio::sync::OnceCell<
-    RwLock<Option<tokio::sync::mpsc::UnboundedSender<Message>>>,
-> = tokio::sync::OnceCell::const_new();
+struct CloudConnectionHandle {
+    tx: tokio::sync::mpsc::UnboundedSender<Message>,
+    shutdown: watch::Sender<bool>,
+}
 
-pub async fn cloud_ws_set_tx(tx: Option<tokio::sync::mpsc::UnboundedSender<Message>>) {
+// Publish the sender and cancellation signal together.
+static CLOUD_WS_TX: tokio::sync::OnceCell<RwLock<Option<CloudConnectionHandle>>> =
+    tokio::sync::OnceCell::const_new();
+
+async fn cloud_ws_set_tx(tx: Option<CloudConnectionHandle>) {
     let cell = CLOUD_WS_TX.get_or_init(|| async { RwLock::new(None) }).await;
     *cell.write().await = tx;
 }
 
 pub async fn cloud_ws_send_json(value: &serde_json::Value) -> anyhow::Result<()> {
     let cell = CLOUD_WS_TX.get_or_init(|| async { RwLock::new(None) }).await;
-    if let Some(tx) = cell.read().await.as_ref() {
-        tx.send(Message::Text(value.to_string().as_str().into()))?;
+    if let Some(connection) = cell.read().await.as_ref() {
+        connection.tx.send(Message::Text(value.to_string().as_str().into()))?;
         Ok(())
     } else {
         anyhow::bail!("cloud ws tx not available")
@@ -38,27 +42,53 @@ pub async fn cloud_ws_send_json(value: &serde_json::Value) -> anyhow::Result<()>
 
 pub async fn cloud_ws_close() -> Result<()> {
     let cell = CLOUD_WS_TX.get_or_init(|| async { RwLock::new(None) }).await;
-    if let Some(tx) = cell.read().await.as_ref() {
-        tx.send(Message::Close(None))?;
+    if let Some(connection) = cell.write().await.take() {
+        // Local teardown must not wait for a network write to complete.
+        let _ = connection.shutdown.send(true);
     }
     Ok(())
 }
 
 /// Cloud WebSocket client for handling cloud connections
+#[derive(Clone)]
 pub struct CloudWebSocketClient {
+    cloud_clock: Option<(u64, std::time::Instant)>,
+    setup_tasks: std::sync::Arc<tokio::sync::Mutex<Vec<(String, tokio::task::JoinHandle<()>)>>>,
     url: String,
     token: String,
     device_id: String,
     write_tx: Option<tokio::sync::mpsc::UnboundedSender<Message>>,
+    authorization: std::sync::Arc<tokio::sync::Mutex<super::authorization::AuthorizationLeases>>,
 }
 
 impl CloudWebSocketClient {
     pub fn new(url: String, token: String, device_id: String) -> Self {
-        Self { url, token, device_id, write_tx: None }
+        Self {
+            url,
+            token,
+            device_id,
+            write_tx: None,
+            authorization: Default::default(),
+            cloud_clock: None,
+            setup_tasks: Default::default(),
+        }
     }
 
     /// Connect to cloud WebSocket and handle messages
     pub async fn connect(&mut self) -> Result<()> {
+        let result = self.connect_inner().await;
+        self.write_tx = None;
+        cloud_ws_set_tx(None).await;
+        for (_, task) in self.setup_tasks.lock().await.drain(..) {
+            task.abort();
+            let _ = task.await;
+        }
+        self.authorization.lock().await.clear();
+        close_all_cloud_sessions().await;
+        result
+    }
+
+    async fn connect_inner(&mut self) -> Result<()> {
         let ws_url = self.url.replace("https://", "wss://").replace("http://", "ws://");
         info!("Connecting to cloud WebSocket: {}", ws_url);
 
@@ -71,6 +101,7 @@ impl CloudWebSocketClient {
 
             let headers = req.headers_mut();
             headers.insert("X-Device-ID", HeaderValue::from_str(&self.device_id)?);
+            headers.insert("X-Cloud-Session-Auth", HeaderValue::from_static("lease-v1"));
             headers.insert("X-App-Version", HeaderValue::from_str(app_version.as_str())?);
             headers
                 .insert("Authorization", HeaderValue::from_str(&format!("Bearer {}", self.token))?);
@@ -79,7 +110,8 @@ impl CloudWebSocketClient {
         }
 
         // Connect with request (no initial auth message)
-        let (ws_stream, _) =
+        let handshake_started = std::time::Instant::now();
+        let (ws_stream, response) =
             match tokio::time::timeout(CLOUD_WEBSOCKET_CONNECT_TIMEOUT, connect_async(req)).await {
                 Ok(Ok(pair)) => pair,
                 Ok(Err(e)) => return Err(e.into()),
@@ -90,19 +122,29 @@ impl CloudWebSocketClient {
                     );
                 }
             };
+        let server_ms = response
+            .headers()
+            .get("X-Cloud-Time-Ms")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.parse::<u64>().ok())
+            .ok_or_else(|| anyhow::anyhow!("Cloud clock handshake required"))?;
+        self.cloud_clock = Some((server_ms, handshake_started));
         let (mut write, mut read) = ws_stream.split();
         info!("Cloud WebSocket connection established");
 
         // Create channel for sending messages
         let (write_tx, mut write_rx) = tokio::sync::mpsc::unbounded_channel::<Message>();
+        let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
         self.write_tx = Some(write_tx.clone());
-        cloud_ws_set_tx(Some(write_tx.clone())).await;
+        cloud_ws_set_tx(Some(CloudConnectionHandle {
+            tx: write_tx.clone(),
+            shutdown: shutdown_tx.clone(),
+        }))
+        .await;
 
         // The handshake has completed, so the manager may now report the
         // cloud connection as Connected (it stays Connecting until here).
         get_cloud_manager().set_state(CloudConnectionState::Connected);
-
-        let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
 
         // Spawn task to handle outgoing messages
         let shutdown_tx_write = shutdown_tx.clone();
@@ -118,6 +160,7 @@ impl CloudWebSocketClient {
                     break;
                 }
                 if is_close {
+                    let _ = shutdown_tx_write.send(true);
                     break;
                 }
             }
@@ -150,7 +193,7 @@ impl CloudWebSocketClient {
                 biased;
                 changed = shutdown_rx.changed() => {
                     if changed.is_ok() && *shutdown_rx.borrow_and_update() {
-                        info!("WebSocket write path failed, closing read loop");
+                        info!("Cloud WebSocket shutdown requested, closing read loop");
                         break;
                     }
                 }
@@ -230,6 +273,12 @@ impl CloudWebSocketClient {
         Ok(())
     }
 
+    fn authorization_deadline(&self, expiry: u64) -> Option<std::time::Instant> {
+        let (server_ms, anchor) = self.cloud_clock?;
+        let now = std::time::Instant::now();
+        super::authorization::anchored_deadline(expiry, server_ms, anchor, now)
+    }
+
     /// Handle incoming WebSocket messages
     async fn handle_message(&self, message: &str) -> Result<()> {
         let parsed: Value = serde_json::from_str(message).map_err(|e| {
@@ -244,26 +293,21 @@ impl CloudWebSocketClient {
                     self.send_pong().await?;
                 }
                 "offer" => {
-                    info!("Received offer from cloud");
-                    self.handle_session_request(&parsed).await?;
+                    self.start_session_request(&parsed).await?;
                 }
                 "new-ice-candidate" => {
-                    if let Some(session_id) =
-                        parsed.get("session_id").and_then(|v| v.as_str())
-                    {
+                    if let Some(session_id) = parsed.get("session_id").and_then(|v| v.as_str()) {
                         if let Some(data) = parsed.get("data") {
-                            if let Some(session) =
-                                crate::web::get_global_app_state().get_session_by_id(session_id).await
+                            if let Some(session) = crate::web::get_global_app_state()
+                                .get_session_by_id(session_id)
+                                .await
                             {
                                 let candidate_json = serde_json::to_string(data)?;
                                 if let Err(e) = session.add_ice_candidate(&candidate_json).await {
                                     warn!("Failed to add ICE candidate: {}", e);
                                 }
                             } else {
-                                warn!(
-                                    "No session {} for inbound cloud ICE candidate",
-                                    session_id
-                                );
+                                warn!("No session {} for inbound cloud ICE candidate", session_id);
                             }
                         }
                     } else {
@@ -273,8 +317,21 @@ impl CloudWebSocketClient {
                     }
                 }
                 "session_request" => {
-                    info!("Received session request from cloud");
-                    self.handle_session_request(&parsed).await?;
+                    self.start_session_request(&parsed).await?;
+                }
+                "session_authorization" => {
+                    let client_id = super::signaling_frame::parse_client_id(&parsed)
+                        .ok_or_else(|| anyhow::anyhow!("Missing authorization client id"))?;
+                    let expires = parsed
+                        .get("authorizationExpiresAt")
+                        .and_then(Value::as_u64)
+                        .and_then(|expiry| self.authorization_deadline(expiry))
+                        .ok_or_else(|| anyhow::anyhow!("Invalid authorization lease"))?;
+                    self.authorization.lock().await.renew(
+                        &client_id,
+                        expires,
+                        std::time::Instant::now(),
+                    );
                 }
                 "session_close" => {
                     info!("Received session close request from cloud");
@@ -299,16 +356,32 @@ impl CloudWebSocketClient {
     /// authorized by the cloud (the client WS passed BelongsToUser); the
     /// legacy oidcGoogle comparison below never executed (serde rename
     /// mismatch, F2) and its token was stale anyway (F9).
-    async fn handle_session_request(&self, message: &Value) -> Result<()> {
-        info!("Handling cloud session request");
-
-        let client_id = super::signaling_frame::parse_client_id(message);
+    async fn start_session_request(&self, message: &Value) -> Result<()> {
+        let client_id = super::signaling_frame::parse_client_id(message)
+            .ok_or_else(|| anyhow::anyhow!("Cloud authorization requires client id"))?;
 
         if let Some(data) = message.get("data") {
             let request: WebRTCSessionRequest = serde_json::from_value(data.clone())?;
 
-            // Create WebRTC session
-            self.create_cloud_webrtc_session(request, client_id).await?;
+            let deadline = self
+                .authorization_deadline(request.authorization_expires_at)
+                .ok_or_else(|| anyhow::anyhow!("Cloud authorization lease required"))?;
+            let mut tasks = self.setup_tasks.lock().await;
+            tasks.retain(|(_, task)| !task.is_finished());
+            if tasks.len() >= 16 || tasks.iter().any(|(id, _)| id == &client_id) {
+                anyhow::bail!("Cloud session setup already pending or capacity reached");
+            }
+            self.authorization.lock().await.grant(&client_id, deadline);
+            let setup_id = client_id.clone();
+            let client = self.clone();
+            let task = tokio::spawn(async move {
+                if let Err(error) =
+                    client.create_cloud_webrtc_session(request, Some(client_id)).await
+                {
+                    error!("Cloud session setup failed: {}", error);
+                }
+            });
+            tasks.push((setup_id, task));
         }
 
         Ok(())
@@ -325,8 +398,6 @@ impl CloudWebSocketClient {
         use crate::web::get_global_app_state;
         use crate::webrtc::{IceServerConfig, SessionConfig, get_webrtc_api, resolve_ice_servers};
 
-        info!("Creating cloud WebRTC session");
-
         // Get global app state
         let app_state = get_global_app_state().clone();
 
@@ -335,8 +406,9 @@ impl CloudWebSocketClient {
 
         let role = match request.client_type.as_deref() {
             None | Some("") => SessionRole::User,
-            Some(s) => SessionRole::parse(s)
-                .ok_or_else(|| anyhow::anyhow!("Invalid clientType: {s}"))?,
+            Some(s) => {
+                SessionRole::parse(s).ok_or_else(|| anyhow::anyhow!("Invalid clientType: {s}"))?
+            }
         };
 
         let credentialed: Vec<IceServerConfig> = request
@@ -371,6 +443,23 @@ impl CloudWebSocketClient {
             })?;
 
         let session_id = session.id.clone();
+        let authorization = self.authorization.clone();
+        let client_key = client_id.clone().ok_or_else(|| anyhow::anyhow!("Missing client id"))?;
+        let guarded_id = session_id.clone();
+        let guarded_state = app_state.clone();
+        // This task runs even while SDP setup or the cloud reader is stalled.
+        tokio::spawn(async move {
+            loop {
+                if guarded_state.get_session_by_id(&guarded_id).await.is_none() {
+                    break;
+                }
+                if !authorization.lock().await.valid(&client_key, std::time::Instant::now()) {
+                    crate::webrtc::remove_and_close_session(&guarded_state, &guarded_id).await;
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+            }
+        });
 
         // Exchange SDP offer/answer. new_session registers the session, so every
         // subsequent setup error must remove it and close its peer connection.
@@ -383,6 +472,15 @@ impl CloudWebSocketClient {
             }
         };
 
+        if !self
+            .authorization
+            .lock()
+            .await
+            .valid(client_id.as_deref().unwrap_or(""), std::time::Instant::now())
+        {
+            crate::webrtc::remove_and_close_session(&app_state, &session_id).await;
+            anyhow::bail!("Cloud authorization expired during setup");
+        }
         match crate::webrtc::claim_and_activate_session(app_state.clone(), session.clone()).await? {
             ClaimRoleResult::Accepted { .. } => {}
             ClaimRoleResult::RejectedOccupied => {
@@ -417,12 +515,7 @@ impl CloudWebSocketClient {
 
         // Send response back to cloud only after successful claim
         if let Err(e) = self
-            .send_session_response(
-                &answer,
-                &session_id,
-                Some(role.as_str()),
-                client_id.as_deref(),
-            )
+            .send_session_response(&answer, &session_id, Some(role.as_str()), client_id.as_deref())
             .await
         {
             crate::webrtc::remove_and_close_session(&app_state, &session_id).await;
@@ -441,12 +534,8 @@ impl CloudWebSocketClient {
         client_type: Option<&str>,
         client_id: Option<&str>,
     ) -> Result<()> {
-        let response = super::signaling_frame::build_answer_frame(
-            answer,
-            session_id,
-            client_type,
-            client_id,
-        );
+        let response =
+            super::signaling_frame::build_answer_frame(answer, session_id, client_type, client_id);
 
         if let Some(tx) = &self.write_tx {
             let message = Message::Text(response.to_string().as_str().into());
@@ -480,23 +569,24 @@ impl CloudWebSocketClient {
     async fn handle_session_close(&self, message: &Value) -> Result<()> {
         use crate::web::get_global_app_state;
 
-        if let Some(session_id) =
-            message.get("data").and_then(|data| data.get("session_id")).and_then(|id| id.as_str())
-        {
-            info!("Closing session: {}", session_id);
-
-            // Removing first transfers cleanup ownership and prevents the ICE
-            // Closed callback from starting a second concurrent close.
-            let app_state = get_global_app_state();
-            if crate::webrtc::remove_and_close_session(&app_state, session_id).await {
-                info!("Session {} closed successfully", session_id);
-                // Send confirmation back to cloud
-                self.send_session_close_confirmation(session_id).await?;
-            } else {
-                warn!("Session {} not found for closing", session_id);
+        // Only cloud sessions minted for this cloud client may be closed here.
+        if let Some(client_id) = super::signaling_frame::parse_client_id(message) {
+            self.authorization.lock().await.revoke(&client_id);
+            let state = get_global_app_state();
+            let ids: Vec<String> = state
+                .sessions
+                .read()
+                .await
+                .values()
+                .filter(|s| s.is_cloud && s.cloud_client_id.as_deref() == Some(client_id.as_str()))
+                .map(|s| s.id.clone())
+                .collect();
+            for id in ids {
+                crate::webrtc::remove_and_close_session(&state, &id).await;
+                self.send_session_close_confirmation(&id).await?;
             }
         } else {
-            warn!("Invalid session close request: missing session_id");
+            anyhow::bail!("Cloud session close requires client id");
         }
 
         Ok(())
@@ -516,7 +606,6 @@ impl CloudWebSocketClient {
             let message = Message::Text(response.to_string().as_str().into());
             tx.send(message)
                 .map_err(|_| anyhow::anyhow!("Failed to send session close confirmation"))?;
-            info!("Session close confirmation sent to cloud");
         }
 
         Ok(())
@@ -547,5 +636,15 @@ impl CloudWebSocketClient {
         }
 
         Ok(())
+    }
+}
+
+/// Cloud disconnect/unbind never tears down an independent LAN session.
+pub(crate) async fn close_all_cloud_sessions() {
+    let state = crate::web::get_global_app_state();
+    let ids: Vec<String> =
+        state.sessions.read().await.values().filter(|s| s.is_cloud).map(|s| s.id.clone()).collect();
+    for id in ids {
+        crate::webrtc::remove_and_close_session(&state, &id).await;
     }
 }

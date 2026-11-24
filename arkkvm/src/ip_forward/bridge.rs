@@ -12,6 +12,7 @@ use bytes::{Bytes, BytesMut};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpStream, UdpSocket};
 use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 use webrtc::data_channel::{DataChannel, RTCDataChannelMessage};
 
@@ -31,6 +32,7 @@ impl IpForward {
     pub async fn attach_async(
         channel: Arc<dyn DataChannel>,
         params: IpForwardParams,
+        dc_cancel: CancellationToken,
     ) -> Result<()> {
         let label = channel.label().await.unwrap_or_default();
         info!(
@@ -44,7 +46,7 @@ impl IpForward {
         let (dc_tx, dc_rx) = mpsc::channel::<Bytes>(64);
         let (close_tx, close_rx) = mpsc::channel::<()>(1);
         let udp_max = matches!(&params.protocol, ForwardProtocol::Udp).then_some(UDP_MAX_DATAGRAM);
-        bind_dc_handlers(channel.clone(), dc_tx, close_tx, udp_max);
+        bind_dc_handlers(channel.clone(), dc_tx, close_tx, udp_max, dc_cancel);
 
         // Strong binding: no target I/O until the DataChannel can carry bytes.
         wait_dc_open(&channel, std::time::Duration::from_secs(30)).await?;
@@ -66,6 +68,7 @@ fn bind_dc_handlers(
     dc_tx: mpsc::Sender<Bytes>,
     close_tx: mpsc::Sender<()>,
     udp_max: Option<usize>,
+    dc_cancel: CancellationToken,
 ) {
     let close_tx_msg = close_tx.clone();
     let on_message = Box::new(move |msg: RTCDataChannelMessage| {
@@ -99,6 +102,7 @@ fn bind_dc_handlers(
             on_close: Some(on_close),
             ..Default::default()
         },
+        dc_cancel,
     );
 }
 
@@ -159,7 +163,7 @@ async fn bridge_tcp(
             if n == 0 {
                 break;
             }
-            bp.wait_writable(&channel_out).await;
+            bp.wait_writable(&channel_out).await.context("dc wait writable")?;
             channel_out.send(BytesMut::from(&buf[..n])).await.context("dc send")?;
         }
         Ok::<(), anyhow::Error>(())
@@ -253,7 +257,7 @@ async fn bridge_udp(
             if n == 0 {
                 continue;
             }
-            bp.wait_writable(&channel_out).await;
+            bp.wait_writable(&channel_out).await.context("dc wait writable")?;
             channel_out.send(BytesMut::from(&buf[..n])).await.context("dc send")?;
         }
         #[allow(unreachable_code)]

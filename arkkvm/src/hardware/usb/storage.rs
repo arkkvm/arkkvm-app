@@ -21,6 +21,7 @@ use uuid::Uuid;
 
 use crate::assets::BuiltinImages;
 use crate::config::get_config_manager;
+use crate::error::{AppError, ErrorCode};
 use crate::hardware::block_device::{
     NbdDevice, RemoteImageReader, set_current_remote_image_reader,
 };
@@ -78,7 +79,11 @@ static CURRENT_VIRTUAL_MEDIA_STATE: RwLock<Option<VirtualMediaState>> = RwLock::
 static NBD_DEVICE: RwLock<Option<NbdDevice>> = RwLock::new(None);
 
 fn require_usb() -> Result<Arc<UsbClient>> {
-    crate::services::get_usb().ok_or_else(|| anyhow!("USB sidecar not available"))
+    let usb = crate::services::get_usb().ok_or_else(|| {
+        AppError::new(ErrorCode::StorageUsbSidecarUnavailable)
+            .with_message("USB sidecar not available")
+    })?;
+    Ok(usb)
 }
 
 /// VM LUN mode from usb_devices sidecar runtime state.
@@ -174,7 +179,9 @@ pub async fn mount_with_http(url: &str, mode: VirtualMediaMode) -> Result<()> {
     {
         let mut st = CURRENT_VIRTUAL_MEDIA_STATE.write();
         if st.is_some() {
-            return Err(anyhow!("another virtual media is already mounted"));
+            return Err(AppError::new(ErrorCode::VmAlreadyMounted)
+                .with_message("another virtual media is already mounted")
+                .into());
         }
         *st = Some(VirtualMediaState {
             source: VirtualMediaSource::HTTP,
@@ -204,7 +211,9 @@ pub async fn mount_with_webrtc(filename: &str, size: i64, mode: VirtualMediaMode
     {
         let mut st = CURRENT_VIRTUAL_MEDIA_STATE.write();
         if st.is_some() {
-            return Err(anyhow!("another virtual media is already mounted"));
+            return Err(AppError::new(ErrorCode::VmAlreadyMounted)
+                .with_message("another virtual media is already mounted")
+                .into());
         }
         *st = Some(VirtualMediaState {
             source: VirtualMediaSource::WebRTC,
@@ -269,7 +278,7 @@ pub async fn mount_with_file_img() -> Result<()> {
 
     let full_path = Path::new(IMG_FILE_PATH).join(IMG_FILE_NAME);
     if !full_path.exists() {
-        return Err(anyhow!("image file not found"));
+        return Err(AppError::new(ErrorCode::VmImageNotFound).with_message("image file not found").into());
     }
 
     let _meta = fs::metadata(&full_path)
@@ -335,14 +344,22 @@ fn sanitize_filename(filename: &str) -> Result<String> {
     use std::path::Component;
     let p = Path::new(filename);
     if p.is_absolute() {
-        return Err(anyhow!("invalid filename"));
+        return Err(AppError::new(ErrorCode::StorageInvalidFilename)
+            .with_message("invalid filename")
+            .into());
     }
     if p.components().any(|c| matches!(c, Component::ParentDir)) {
-        return Err(anyhow!("invalid filename"));
+        return Err(AppError::new(ErrorCode::StorageInvalidFilename)
+            .with_message("invalid filename")
+            .into());
     }
-    let base = p.file_name().and_then(|s| s.to_str()).ok_or_else(|| anyhow!("invalid filename"))?;
+    let base = p.file_name().and_then(|s| s.to_str()).ok_or_else(|| {
+        AppError::new(ErrorCode::StorageInvalidFilename).with_message("invalid filename")
+    })?;
     if base.is_empty() || base == "." {
-        return Err(anyhow!("invalid filename"));
+        return Err(AppError::new(ErrorCode::StorageInvalidFilename)
+            .with_message("invalid filename")
+            .into());
     }
     Ok(base.to_string())
 }
@@ -418,7 +435,7 @@ fn start_nbd() -> Result<()> {
         debug!("nbd device started");
         return Ok(());
     }
-    Err(anyhow!("nbd device not available"))
+    Err(AppError::new(ErrorCode::VmNbdUnavailable).with_message("nbd device not available").into())
 }
 
 fn stop_nbd() {
@@ -469,7 +486,7 @@ async fn wait_nbd_ready() -> Result<()> {
         }
 
         if Instant::now() >= deadline {
-            return Err(anyhow!("nbd ready timeout: pid_ok={}, size_ok={}", pid_ok, size_ok));
+            return Err(AppError::new(ErrorCode::VmNbdReadyTimeout).with_message(format!("nbd ready timeout: pid_ok={}, size_ok={}", pid_ok, size_ok)).into());
         }
         sleep(NBD_READY_POLL_INTERVAL).await;
     }
@@ -668,7 +685,13 @@ impl HttpRangeReader {
                 }
             }
         }
-        Err(last_err.map(|e| anyhow::Error::from(e)).unwrap_or_else(|| anyhow!("http send failed")))
+        Err(AppError::new(ErrorCode::VmUrlUnreachable)
+            .with_message(
+                last_err
+                    .map(|e| e.to_string())
+                    .unwrap_or_else(|| "http send failed".to_string()),
+            )
+            .into())
     }
 
     fn fetch_range_once(&self, req_off: i64, req_end: i64, out: &mut [u8]) -> Result<usize> {
@@ -691,10 +714,10 @@ impl HttpRangeReader {
         let cr = cr_raw.and_then(Self::parse_content_range);
         let acceptable = status == reqwest::StatusCode::PARTIAL_CONTENT || cr.is_some();
         if !acceptable || cr.is_none() {
-            let err = anyhow!(
+            let err = AppError::new(ErrorCode::VmUrlNoRange).with_message(format!(
                 "range GET: HTTP {} (need 206 Partial Content, or 2xx with Content-Range); server may not support Range",
                 status
-            );
+            ));
             error!(
                 req_off,
                 req_end,
@@ -706,18 +729,18 @@ impl HttpRangeReader {
                 "{}",
                 err
             );
-            return Err(err);
+            return Err(err.into());
         }
         let (got_start, got_end, _total) = cr.expect("checked is_some above");
         if got_start != req_off || got_end < got_start {
             self.metrics.range_mismatch.fetch_add(1, Ordering::Relaxed);
-            let err = anyhow!(
+            let err = AppError::new(ErrorCode::VmUrlRangeMismatch).with_message(format!(
                 "range GET: mismatched Content-Range {}-{} for requested {}-{}",
                 got_start,
                 got_end,
                 req_off,
                 req_end
-            );
+            ));
             error!(
                 req_off,
                 req_end,
@@ -729,11 +752,12 @@ impl HttpRangeReader {
                 "{}",
                 err
             );
-            return Err(err);
+            return Err(err.into());
         }
         let expected = (got_end - got_start + 1) as usize;
         if expected == 0 {
-            let err = anyhow!("range GET: zero-length Content-Range");
+            let err = AppError::new(ErrorCode::VmUrlRangeMismatch)
+                .with_message("range GET: zero-length Content-Range");
             error!(
                 req_off,
                 req_end,
@@ -745,21 +769,26 @@ impl HttpRangeReader {
                 "{}",
                 err
             );
-            return Err(err);
+            return Err(err.into());
         }
         if expected > out.len() {
-            return Err(anyhow!(
-                "range response larger than output buffer: expected={} out={}",
-                expected,
-                out.len()
-            ));
+            return Err(AppError::new(ErrorCode::VmUrlRangeMismatch)
+                .with_message(format!(
+                    "range response larger than output buffer: expected={} out={}",
+                    expected,
+                    out.len()
+                ))
+                .into());
         }
 
         let mut read = 0usize;
         while read < expected {
             let n = resp
                 .read(&mut out[read..expected])
-                .map_err(|e| anyhow!("failed to read response body: {e}"))?;
+                .map_err(|e| {
+                    AppError::new(ErrorCode::VmUrlUnreachable)
+                        .with_message(format!("failed to read response body: {e}"))
+                })?;
             if n == 0 {
                 break;
             }
@@ -767,20 +796,30 @@ impl HttpRangeReader {
         }
         if read != expected {
             self.metrics.short_body_error.fetch_add(1, Ordering::Relaxed);
-            return Err(anyhow!(
-                "short HTTP range body: expected {} bytes, got {} (off={}, end={})",
-                expected,
-                read,
-                req_off,
-                req_end
-            ));
+            return Err(AppError::new(ErrorCode::VmUrlRangeMismatch)
+                .with_message(format!(
+                    "short HTTP range body: expected {} bytes, got {} (off={}, end={})",
+                    expected,
+                    read,
+                    req_off,
+                    req_end
+                ))
+                .into());
         }
 
         let mut probe = [0u8; 1];
         match resp.read(&mut probe) {
             Ok(0) => {}
-            Ok(_) => return Err(anyhow!("range response too long: got more than expected bytes")),
-            Err(e) => return Err(anyhow!("failed to drain response: {e}")),
+            Ok(_) => {
+                return Err(AppError::new(ErrorCode::VmUrlRangeMismatch)
+                    .with_message("range response too long: got more than expected bytes")
+                    .into())
+            }
+            Err(e) => {
+                return Err(AppError::new(ErrorCode::VmUrlUnreachable)
+                    .with_message(format!("failed to drain response: {e}"))
+                    .into())
+            }
         }
         if req_id % 256 == 0 {
             debug!(req_id, req_off, req_end, expected, "http range fetch sample");
@@ -1004,13 +1043,15 @@ impl HttpRangeReader {
                     "short HTTP range body; reissuing remaining range"
                 );
                 if reissue > HTTP_RANGE_READ_REISSUE_MAX {
-                    return Err(anyhow!(
-                        "short HTTP range body after {} reissues (off={}, len={}, got={})",
-                        HTTP_RANGE_READ_REISSUE_MAX,
-                        off,
-                        want,
-                        total
-                    ));
+                    return Err(AppError::new(ErrorCode::VmUrlRangeMismatch)
+                        .with_message(format!(
+                            "short HTTP range body after {} reissues (off={}, len={}, got={})",
+                            HTTP_RANGE_READ_REISSUE_MAX,
+                            off,
+                            want,
+                            total
+                        ))
+                        .into());
                 }
             }
         }
@@ -1026,7 +1067,7 @@ impl HttpRangeReader {
     fn new(url: &str) -> Result<Self> {
         // Accept http and https
         if !(url.starts_with("http://") || url.starts_with("https://")) {
-            return Err(anyhow!("unsupported url scheme"));
+            return Err(AppError::new(ErrorCode::VmUrlInvalidScheme).with_message("unsupported url scheme").into());
         }
         let connect_timeout_secs = read_env_u64("ARKKVM_HTTP_CONNECT_TIMEOUT_SECS", 20, 3, 300);
         let request_timeout_secs = read_env_u64("ARKKVM_HTTP_REQUEST_TIMEOUT_SECS", 45, 5, 600);
@@ -1069,10 +1110,12 @@ impl HttpRangeReader {
         let acceptable =
             status == reqwest::StatusCode::PARTIAL_CONTENT || (status.is_success() && has_cr);
         if !acceptable {
-            return Err(anyhow!(
-                "range probe: HTTP {} (need 206 or 2xx with Content-Range); byte ranges required for NBD",
-                status
-            ));
+            return Err(AppError::new(ErrorCode::VmUrlNoRange)
+                .with_message(format!(
+                    "range probe: HTTP {} (need 206 or 2xx with Content-Range); byte ranges required for NBD",
+                    status
+                ))
+                .into());
         }
 
         let size = if let Some(cr) = resp.headers().get(reqwest::header::CONTENT_RANGE)
@@ -1083,10 +1126,12 @@ impl HttpRangeReader {
         {
             total
         } else {
-            return Err(anyhow!(
-                "range probe: missing or invalid Content-Range header (got HTTP {})",
-                status
-            ));
+            return Err(AppError::new(ErrorCode::VmUrlNoRange)
+                .with_message(format!(
+                    "range probe: missing or invalid Content-Range header (got HTTP {})",
+                    status
+                ))
+                .into());
         };
 
         let _ = resp.bytes().context("range probe: read body")?;
@@ -1182,11 +1227,28 @@ pub trait WebRtcReadHandler: Send + Sync {
     fn read(&self, offset: i64, size: i64) -> Result<Vec<u8>>;
 }
 
-static WEBRTC_READ_HANDLER: RwLock<Option<Arc<dyn WebRtcReadHandler>>> = RwLock::new(None);
+struct OwnedWebRtcReadHandler {
+    session_id: String,
+    handler: Arc<dyn WebRtcReadHandler>,
+}
 
-/// Install WebRTC read handler. Should be called when the "disk" data channel is available.
-pub fn set_webrtc_read_handler(handler: Option<Arc<dyn WebRtcReadHandler>>) {
-    *WEBRTC_READ_HANDLER.write() = handler;
+static WEBRTC_READ_HANDLER: RwLock<Option<OwnedWebRtcReadHandler>> = RwLock::new(None);
+
+/// Install WebRTC read handler for `session_id`. Replaces any previous owner.
+pub fn set_webrtc_read_handler(session_id: &str, handler: Option<Arc<dyn WebRtcReadHandler>>) {
+    let mut guard = WEBRTC_READ_HANDLER.write();
+    *guard = handler.map(|handler| OwnedWebRtcReadHandler {
+        session_id: session_id.to_owned(),
+        handler,
+    });
+}
+
+/// Clear the WebRTC read handler only when `session_id` still owns it.
+pub fn clear_webrtc_read_handler_for_session(session_id: &str) {
+    let mut guard = WEBRTC_READ_HANDLER.write();
+    if guard.as_ref().is_some_and(|owned| owned.session_id == session_id) {
+        *guard = None;
+    }
 }
 
 struct WebRtcDiskReader {
@@ -1201,8 +1263,13 @@ impl WebRtcDiskReader {
 
 impl RemoteImageReader for WebRtcDiskReader {
     fn read_at(&self, off: i64, buf: &mut [u8]) -> Result<usize> {
-        let handler =
-            WEBRTC_READ_HANDLER.read().clone().ok_or_else(|| anyhow!("not active session"))?;
+        let handler = WEBRTC_READ_HANDLER
+            .read()
+            .as_ref()
+            .map(|owned| owned.handler.clone())
+            .ok_or_else(|| {
+                AppError::new(ErrorCode::VmWebRtcInactive).with_message("not active session")
+            })?;
         if off < 0 {
             return Err(anyhow!("invalid range"));
         }
@@ -1314,7 +1381,9 @@ pub async fn start_storage_file_upload(filename: &str, size: i64) -> Result<Stor
     upload_path.set_file_name(appended);
 
     if final_path.exists() {
-        return Err(anyhow!("file already exists: {}", filename));
+        return Err(AppError::new(ErrorCode::StorageFileExists)
+            .with_message(format!("file already exists: {}", filename))
+            .into());
     }
 
     let mut pending = PENDING_UPLOADS.lock().await;
@@ -1333,7 +1402,7 @@ pub async fn start_storage_file_upload(filename: &str, size: i64) -> Result<Stor
     }) {
         let entry = pending.get_mut(&upload_id).expect("checked above");
         if entry.channel_open {
-            return Err(anyhow!("upload already in progress"));
+            return Err(AppError::new(ErrorCode::StorageUploadInProgress).with_message("upload already in progress").into());
         }
         if disk_size > size {
             return Err(anyhow!(
@@ -1365,7 +1434,7 @@ pub async fn start_storage_file_upload(filename: &str, size: i64) -> Result<Stor
                 .map(|(id, _)| id.clone())
                 .collect();
             if pending.values().any(|entry| entry.upload_path == upload_path && entry.channel_open) {
-                return Err(anyhow!("upload already in progress"));
+                return Err(AppError::new(ErrorCode::StorageUploadInProgress).with_message("upload already in progress").into());
             }
             for id in active_ids {
                 pending.remove(&id);
@@ -1475,9 +1544,9 @@ pub async fn start_storage_file_upload(filename: &str, size: i64) -> Result<Stor
 /// Mark the active session as owned by one DataChannel. A second channel is rejected.
 pub async fn claim_upload_channel(upload_id: &str) -> Result<()> {
     let mut map = PENDING_UPLOADS.lock().await;
-    let entry = map.get_mut(upload_id).ok_or_else(|| anyhow!("upload not found"))?;
+    let entry = map.get_mut(upload_id).ok_or_else(|| AppError::new(ErrorCode::StorageUploadNotFound).with_message("upload not found"))?;
     if entry.channel_open {
-        return Err(anyhow!("upload already in progress"));
+        return Err(AppError::new(ErrorCode::StorageUploadInProgress).with_message("upload already in progress").into());
     }
     entry.channel_open = true;
     Ok(())
@@ -1485,7 +1554,7 @@ pub async fn claim_upload_channel(upload_id: &str) -> Result<()> {
 
 pub async fn append_upload_data(upload_id: &str, data: &[u8]) -> Result<(i64, i64)> {
     let mut map = PENDING_UPLOADS.lock().await;
-    let entry = map.get_mut(upload_id).ok_or_else(|| anyhow!("upload not found"))?;
+    let entry = map.get_mut(upload_id).ok_or_else(|| AppError::new(ErrorCode::StorageUploadNotFound).with_message("upload not found"))?;
     let in_len = data.len();
     let already_before = entry.already_uploaded_bytes;
     let size = entry.size;
@@ -1498,7 +1567,7 @@ pub async fn append_upload_data(upload_id: &str, data: &[u8]) -> Result<(i64, i6
     }
     if !data.is_empty() {
         let Some(file) = entry.file.as_mut() else {
-            return Err(anyhow!("upload file handle not open"));
+            return Err(AppError::new(ErrorCode::StorageUploadHandleClosed).with_message("upload file handle not open").into());
         };
         let wrote = data.len();
         file.write_all(data)
@@ -1518,7 +1587,7 @@ pub async fn append_upload_data(upload_id: &str, data: &[u8]) -> Result<(i64, i6
 pub async fn complete_upload(upload_id: &str) -> Result<i64> {
     let mut pending = PENDING_UPLOADS.lock().await;
     let Some(entry) = pending.get_mut(upload_id) else {
-        return Err(anyhow!("upload not found"));
+        return Err(AppError::new(ErrorCode::StorageUploadNotFound).with_message("upload not found").into());
     };
     let upload_path = entry.upload_path.clone();
     let final_path = entry.final_path.clone();
@@ -1595,7 +1664,7 @@ pub async fn complete_upload(upload_id: &str) -> Result<i64> {
 
     let mut closed = PENDING_UPLOADS_CLOSED.lock().await;
     let Some(mut entry) = pending.remove(upload_id) else {
-        return Err(anyhow!("upload not found"));
+        return Err(AppError::new(ErrorCode::StorageUploadNotFound).with_message("upload not found").into());
     };
     entry.channel_open = false;
     entry.already_uploaded_bytes = already;
@@ -1606,7 +1675,7 @@ pub async fn complete_upload(upload_id: &str) -> Result<i64> {
 
 pub async fn get_upload_progress(upload_id: &str) -> Result<(i64, i64)> {
     let map = PENDING_UPLOADS.lock().await;
-    let entry = map.get(upload_id).ok_or_else(|| anyhow!("upload not found"))?;
+    let entry = map.get(upload_id).ok_or_else(|| AppError::new(ErrorCode::StorageUploadNotFound).with_message("upload not found"))?;
     Ok((entry.size, entry.already_uploaded_bytes))
 }
 
@@ -1638,7 +1707,9 @@ pub async fn start_ft_file_upload(
     let cache_size = {
         let remote_fs = REMOTE_FS.read().await;
         if remote_fs.exists(file_path.as_str()).await? {
-            return Err(anyhow!("File already exists"));
+            return Err(AppError::new(ErrorCode::StorageFileExists)
+                .with_message("File already exists")
+                .into());
         }
         if remote_fs.exists(file_cache_path.as_str()).await? {
             remote_fs.file_size(file_cache_path.as_str()).await? as i64
@@ -1653,7 +1724,7 @@ pub async fn start_ft_file_upload(
             pending.iter().find(|(_, entry)| entry.final_path == file_path && entry.size == size)
         {
             if entry.channel_open {
-                return Err(anyhow!("upload already in progress"));
+                return Err(AppError::new(ErrorCode::StorageUploadInProgress).with_message("upload already in progress").into());
             }
             if entry.already_uploaded_bytes <= size {
                 info!(
@@ -1689,7 +1760,7 @@ pub async fn start_ft_file_upload(
             pending.iter().find(|(_, entry)| entry.final_path == file_path && entry.size == size)
         {
             if entry.channel_open {
-                return Err(anyhow!("upload already in progress"));
+                return Err(AppError::new(ErrorCode::StorageUploadInProgress).with_message("upload already in progress").into());
             }
             return Ok(StorageFileUpload {
                 already_uploaded_bytes: entry.already_uploaded_bytes,
@@ -1734,7 +1805,7 @@ pub async fn start_ft_file_upload(
         pending.iter().find(|(_, entry)| entry.final_path == file_path && entry.size == size)
     {
         if entry.channel_open {
-            return Err(anyhow!("upload already in progress"));
+            return Err(AppError::new(ErrorCode::StorageUploadInProgress).with_message("upload already in progress").into());
         }
         if entry.already_uploaded_bytes <= size {
             return Ok(StorageFileUpload {
@@ -1782,7 +1853,7 @@ async fn discard_ft_cache(file_path: &str, file_cache_path: &str) -> Result<()> 
             entry.channel_open
                 && (entry.final_path == file_path || entry.upload_path == file_cache_path)
         }) {
-            return Err(anyhow!("upload already in progress"));
+            return Err(AppError::new(ErrorCode::StorageUploadInProgress).with_message("upload already in progress").into());
         }
         let active_ids: Vec<String> = pending
             .iter()
@@ -1845,9 +1916,9 @@ async fn discard_ft_cache(file_path: &str, file_cache_path: &str) -> Result<()> 
 /// Mark the active FT session as owned by one DataChannel. A second channel is rejected.
 pub async fn claim_ft_upload_channel(upload_id: &str) -> Result<()> {
     let mut map = FT_PENDING_UPLOADS.lock().await;
-    let entry = map.get_mut(upload_id).ok_or_else(|| anyhow!("upload not found"))?;
+    let entry = map.get_mut(upload_id).ok_or_else(|| AppError::new(ErrorCode::StorageUploadNotFound).with_message("upload not found"))?;
     if entry.channel_open {
-        return Err(anyhow!("upload already in progress"));
+        return Err(AppError::new(ErrorCode::StorageUploadInProgress).with_message("upload already in progress").into());
     }
     entry.channel_open = true;
     Ok(())
@@ -1855,15 +1926,15 @@ pub async fn claim_ft_upload_channel(upload_id: &str) -> Result<()> {
 
 pub async fn append_ft_upload_data(upload_id: &str, data: &[u8]) -> Result<(i64, i64)> {
     let mut map = FT_PENDING_UPLOADS.lock().await;
-    let entry = map.get_mut(upload_id).ok_or_else(|| anyhow!("upload not found"))?;
+    let entry = map.get_mut(upload_id).ok_or_else(|| AppError::new(ErrorCode::StorageUploadNotFound).with_message("upload not found"))?;
     let data = bytes_within_size(entry.already_uploaded_bytes, entry.size, data);
     if !data.is_empty() {
         let Some(writer) = entry.writer.as_mut() else {
-            return Err(anyhow!("writer not found"));
+            return Err(AppError::new(ErrorCode::StorageUploadHandleClosed).with_message("writer not found").into());
         };
         let written = writer.write_chunk(data).await?;
         if written != data.len() {
-            return Err(anyhow!("Failed to write all data in file"));
+            return Err(AppError::new(ErrorCode::StorageUploadWriteIncomplete).with_message("Failed to write all data in file").into());
         }
         entry.already_uploaded_bytes += data.len() as i64;
     }
@@ -1874,7 +1945,7 @@ pub async fn complete_ft_upload(upload_id: &str) -> Result<()> {
     let (already, size, upload_path, final_path) = {
         let mut pending = FT_PENDING_UPLOADS.lock().await;
         let Some(entry) = pending.get_mut(upload_id) else {
-            return Err(anyhow!("upload not found"));
+            return Err(AppError::new(ErrorCode::StorageUploadNotFound).with_message("upload not found").into());
         };
         if let Some(writer) = entry.writer.as_mut() {
             if let Err(e) = writer.flush().await {
@@ -1935,7 +2006,7 @@ pub async fn complete_ft_upload(upload_id: &str) -> Result<()> {
     let mut pending = FT_PENDING_UPLOADS.lock().await;
     let mut closed = FT_PENDING_UPLOADS_CLOSED.lock().await;
     let Some(mut entry) = pending.remove(upload_id) else {
-        return Err(anyhow!("upload not found"));
+        return Err(AppError::new(ErrorCode::StorageUploadNotFound).with_message("upload not found").into());
     };
     entry.channel_open = false;
     entry.writer = None;
@@ -1945,7 +2016,7 @@ pub async fn complete_ft_upload(upload_id: &str) -> Result<()> {
 
 pub async fn get_ft_upload_progress(upload_id: &str) -> Result<(i64, i64)> {
     let map = FT_PENDING_UPLOADS.lock().await;
-    let entry = map.get(upload_id).ok_or_else(|| anyhow!("upload not found"))?;
+    let entry = map.get(upload_id).ok_or_else(|| AppError::new(ErrorCode::StorageUploadNotFound).with_message("upload not found"))?;
     Ok((entry.size, entry.already_uploaded_bytes))
 }
 
@@ -2171,6 +2242,9 @@ async fn clear_dir_contents(dir: &Path) -> Result<()> {
 
 /// Truncate files in place so open log FDs keep the same inode. Unlink would
 /// leave deleted files occupying space that then shows up as System Data.
+/// Subdirectories are recursed into and truncated in place (not removed): the
+/// standalone kernel log daemon keeps `logs/sys/kernel.log*` open, and removing
+/// the directory would orphan its file descriptors and stall its rotation.
 async fn truncate_dir_files(dir: &Path) -> Result<()> {
     if !dir.exists() {
         return Ok(());
@@ -2182,9 +2256,7 @@ async fn truncate_dir_files(dir: &Path) -> Result<()> {
         let path = entry.path();
         let meta = entry.metadata().await?;
         if meta.is_dir() {
-            fs::remove_dir_all(&path)
-                .await
-                .with_context(|| format!("failed to remove dir {}", path.display()))?;
+            Box::pin(truncate_dir_files(&path)).await?;
         } else {
             let file = OpenOptions::new()
                 .write(true)
@@ -2397,7 +2469,7 @@ pub async fn mount_built_in_image(filename: &str) -> Result<()> {
         return mount_with_storage(&name, VirtualMediaMode::Disk).await;
     }
 
-    Err(anyhow!("image not found in built-in resources: {}", name))
+    Err(AppError::new(ErrorCode::VmBuiltinNotFound).with_message(format!("image not found in built-in resources: {}", name)).into())
 }
 
 // =================================== File Tranfser Begin =====================================
@@ -2412,7 +2484,7 @@ pub async fn load_with_file_img() -> Result<()> {
 
     let mut remote_fs = REMOTE_FS.write().await;
     if let Err(e) = remote_fs.mount().await {
-        return Err(anyhow!("Failed to mount file system: {:?}", e));
+        return Err(AppError::new(ErrorCode::FtMountFailed).with_message(format!("Failed to mount file system: {:?}", e)).into());
     }
 
     let config = get_config_manager();
@@ -2446,7 +2518,7 @@ pub async fn unload_with_file_img() -> Result<()> {
 
     let mut remote_fs = REMOTE_FS.write().await;
     if let Err(e) = remote_fs.unmount().await {
-        return Err(anyhow!("File Tranfser Unloading unmount fatfs error: {:?}", e));
+        return Err(AppError::new(ErrorCode::FtUnmountFailed).with_message(format!("File Tranfser Unloading unmount fatfs error: {:?}", e)).into());
     }
 
     info!("File Tranfser Unmounted FAT32 Filesystem");
@@ -2549,7 +2621,9 @@ pub async fn fs_create_empty_file_with_file_img(path: String) -> Result<()> {
 
 pub async fn fs_download_file(file_path: &str) -> Result<AsyncFileReader> {
     let remote_fs = REMOTE_FS.read().await;
-    remote_fs.create_async_reader(file_path, 1024 * 4).await
+    remote_fs
+        .create_async_reader(file_path, crate::services::local_file::LOCAL_FILE_CHUNK_SIZE)
+        .await
 }
 
 pub async fn fs_file_exists(file_path: &str) -> Result<bool> {

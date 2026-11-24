@@ -1,11 +1,12 @@
 //! VLAN settings — apply immediately as committed (no staging/confirm window).
 
-use anyhow::{Result, bail};
+use anyhow::Result;
 use serde::Serialize;
 use std::sync::atomic::{AtomicU64, Ordering};
 use tracing::info;
 
 use crate::cloud::manager::get_cloud_manager;
+use crate::error::{AppError, ErrorCode};
 use crate::cloud::types::CloudConnectionState;
 use crate::config::get_config_manager;
 use crate::config::types::{
@@ -45,7 +46,13 @@ impl VlanRole {
         match s {
             "primary" => Ok(VlanRole::Primary),
             "secondary" => Ok(VlanRole::Secondary),
-            _ => bail!("Invalid VLAN role: {s} (expected primary or secondary)"),
+            _ => {
+                return Err(AppError::new(ErrorCode::VlanRoleInvalid)
+                    .with_message(format!(
+                        "Invalid VLAN role: {s} (expected primary or secondary)"
+                    ))
+                    .into())
+            }
         }
     }
 }
@@ -160,7 +167,9 @@ pub async fn set_vlan_settings(settings: VlanSettings) -> Result<SetVlanSettings
 
     if let Err(e) = apply_vlan_committed(&settings).await {
         tracing::error!(error = %e, "set_vlan_settings: apply failed");
-        bail!("Failed to apply VLAN settings");
+        return Err(AppError::new(ErrorCode::VlanApplyFailed)
+            .with_message("Failed to apply VLAN settings")
+            .into());
     }
 
     if let Err(e) = get_config_manager()
@@ -170,14 +179,18 @@ pub async fn set_vlan_settings(settings: VlanSettings) -> Result<SetVlanSettings
         .await
     {
         tracing::error!(error = %e, "set_vlan_settings: save config failed");
-        bail!("Failed to save VLAN settings");
+        return Err(AppError::new(ErrorCode::VlanSaveFailed)
+            .with_message("Failed to save VLAN settings")
+            .into());
     }
 
     let redirect = match build_vlan_redirect(&settings).await {
         Ok(r) => r,
         Err(e) => {
             tracing::error!(error = %e, "set_vlan_settings: redirect build failed");
-            bail!("VLAN applied, but redirect info is unavailable");
+            return Err(AppError::new(ErrorCode::VlanRedirectUnavailable)
+                .with_message("VLAN applied, but redirect info is unavailable")
+                .into());
         }
     };
 
@@ -217,7 +230,9 @@ fn schedule_cloud_reconnect_after_apply() {
 pub async fn reapply_current_vlan_settings() -> Result<SetVlanSettingsResponse> {
     let settings = read_vlan_settings_from_conf().await;
     if !settings.vlan_enabled {
-        bail!("VLAN mode is not enabled");
+        return Err(AppError::new(ErrorCode::VlanNotEnabled)
+            .with_message("VLAN mode is not enabled")
+            .into());
     }
     info!("REAPPLY_VLAN: re-applying committed VLAN settings via set_vlan_settings");
     set_vlan_settings(settings).await
@@ -226,18 +241,26 @@ pub async fn reapply_current_vlan_settings() -> Result<SetVlanSettingsResponse> 
 /// Lab/cmd-socket: change primary VLAN id then apply (may break L2 reachability).
 pub async fn set_primary_vlan_id_and_apply(vlan_id: u16) -> Result<SetVlanSettingsResponse> {
     if vlan_id == 0 || vlan_id > 4094 {
-        bail!("VLAN ID must be between 1 and 4094");
+        return Err(AppError::new(ErrorCode::VlanIdOutOfRange)
+            .with_message("VLAN ID must be between 1 and 4094")
+            .into());
     }
     let mut settings = read_vlan_settings_from_conf().await;
     if !settings.vlan_enabled {
-        bail!("VLAN mode is not enabled");
+        return Err(AppError::new(ErrorCode::VlanNotEnabled)
+            .with_message("VLAN mode is not enabled")
+            .into());
     }
     let Some(primary) = settings.primary_vlan.as_mut() else {
-        bail!("Primary VLAN is not configured");
+        return Err(AppError::new(ErrorCode::VlanPrimaryMissing)
+            .with_message("Primary VLAN is not configured")
+            .into());
     };
     if let Some(secondary) = &settings.secondary_vlan {
         if secondary.vlan_id == vlan_id {
-            bail!("Primary and Secondary VLAN IDs must be different");
+            return Err(AppError::new(ErrorCode::VlanIdsMustDiffer)
+                .with_message("Primary and Secondary VLAN IDs must be different")
+                .into());
         }
     }
     info!(
@@ -255,14 +278,20 @@ pub async fn apply_vlan_dhcp_lab(
     secondary_id: Option<u16>,
 ) -> Result<SetVlanSettingsResponse> {
     if primary_id == 0 || primary_id > 4094 {
-        bail!("Primary VLAN ID must be between 1 and 4094");
+        return Err(AppError::new(ErrorCode::VlanIdOutOfRange)
+            .with_message("Primary VLAN ID must be between 1 and 4094")
+            .into());
     }
     if let Some(sid) = secondary_id {
         if sid == 0 || sid > 4094 {
-            bail!("Secondary VLAN ID must be between 1 and 4094");
+            return Err(AppError::new(ErrorCode::VlanIdOutOfRange)
+                .with_message("Secondary VLAN ID must be between 1 and 4094")
+                .into());
         }
         if sid == primary_id {
-            bail!("Primary and Secondary VLAN IDs must be different");
+            return Err(AppError::new(ErrorCode::VlanIdsMustDiffer)
+                .with_message("Primary and Secondary VLAN IDs must be different")
+                .into());
         }
     }
     let dhcp_ep = |vlan_id: u16| VlanEndpointConfig {
@@ -301,25 +330,35 @@ pub async fn renew_vlan_dhcp_lease(role_str: &str) -> Result<()> {
     let effective = read_vlan_settings_from_conf().await;
 
     if !effective.vlan_enabled {
-        bail!("VLAN mode is not enabled");
+        return Err(AppError::new(ErrorCode::VlanNotEnabled)
+            .with_message("VLAN mode is not enabled")
+            .into());
     }
 
     let endpoint = match role {
         VlanRole::Primary => effective
             .primary_vlan
             .as_ref()
-            .ok_or_else(|| anyhow::anyhow!("Primary VLAN is not configured"))?,
+            .ok_or_else(|| {
+                AppError::new(ErrorCode::VlanPrimaryMissing)
+                    .with_message("Primary VLAN is not configured")
+            })?,
         VlanRole::Secondary => effective
             .secondary_vlan
             .as_ref()
-            .ok_or_else(|| anyhow::anyhow!("Secondary VLAN is not configured"))?,
+            .ok_or_else(|| {
+                AppError::new(ErrorCode::VlanPrimaryMissing)
+                    .with_message("Secondary VLAN is not configured")
+            })?,
     };
 
     if endpoint.ipv4_mode != IpV4Mod::Dhcp {
-        bail!(
-            "{} VLAN uses static IPv4; DHCP lease renewal is not applicable",
-            role.as_str()
-        );
+        return Err(AppError::new(ErrorCode::VlanStaticInvalid)
+            .with_message(format!(
+                "{} VLAN uses static IPv4; DHCP lease renewal is not applicable",
+                role.as_str()
+            ))
+            .into());
     }
 
     let iface = vlan_iface_name(endpoint.vlan_id);
@@ -353,14 +392,18 @@ pub fn validate_vlan_settings(settings: &VlanSettings) -> Result<()> {
     let primary = settings
         .primary_vlan
         .as_ref()
-        .ok_or_else(|| anyhow::anyhow!("Primary VLAN is required"))?;
+        .ok_or_else(|| {
+            AppError::new(ErrorCode::VlanPrimaryMissing).with_message("Primary VLAN is required")
+        })?;
 
     validate_vlan_endpoint(primary, "primary")?;
 
     if let Some(secondary) = &settings.secondary_vlan {
         validate_vlan_endpoint(secondary, "secondary")?;
         if secondary.vlan_id == primary.vlan_id {
-            bail!("Primary and secondary VLAN IDs must differ");
+            return Err(AppError::new(ErrorCode::VlanIdsMustDiffer)
+                .with_message("Primary and secondary VLAN IDs must differ")
+                .into());
         }
     }
 
@@ -403,7 +446,9 @@ async fn sync_encrypted_vlan_from_conf_if_needed() -> Result<()> {
 
 fn validate_vlan_endpoint(endpoint: &VlanEndpointConfig, label: &str) -> Result<()> {
     if endpoint.vlan_id == 0 || endpoint.vlan_id > 4094 {
-        bail!("Invalid {label} VLAN ID (1-4094)");
+        return Err(AppError::new(ErrorCode::VlanIdOutOfRange)
+            .with_message(format!("Invalid {label} VLAN ID (1-4094)"))
+            .into());
     }
 
     match endpoint.ipv4_mode {
@@ -416,20 +461,30 @@ fn validate_vlan_endpoint(endpoint: &VlanEndpointConfig, label: &str) -> Result<
 
 fn validate_static_ipv4(static_ipv4: Option<&VlanStaticIpConfig>, label: &str) -> Result<()> {
     let Some(static_ipv4) = static_ipv4 else {
-        bail!("Missing {label} static IP settings");
+        return Err(AppError::new(ErrorCode::VlanStaticInvalid)
+            .with_message(format!("Missing {label} static IP settings"))
+            .into());
     };
     if !check_valid_ipv4(static_ipv4.ip_address.as_str()) {
-        bail!("Invalid {label} IP address");
+        return Err(AppError::new(ErrorCode::VlanStaticInvalid)
+            .with_message(format!("Invalid {label} IP address"))
+            .into());
     }
     if !check_valid_ipv4(static_ipv4.subnet_mask.as_str()) {
-        bail!("Invalid {label} subnet mask");
+        return Err(AppError::new(ErrorCode::VlanStaticInvalid)
+            .with_message(format!("Invalid {label} subnet mask"))
+            .into());
     }
     if !check_valid_ipv4(static_ipv4.gateway.as_str()) {
-        bail!("Invalid {label} gateway");
+        return Err(AppError::new(ErrorCode::VlanStaticInvalid)
+            .with_message(format!("Invalid {label} gateway"))
+            .into());
     }
     for dns in &static_ipv4.dns_servers {
         if !check_valid_ipv4(dns.as_str()) {
-            bail!("Invalid {label} DNS server");
+            return Err(AppError::new(ErrorCode::VlanStaticInvalid)
+                .with_message(format!("Invalid {label} DNS server"))
+                .into());
         }
     }
     Ok(())

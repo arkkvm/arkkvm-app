@@ -2,13 +2,13 @@ use std::sync::Arc;
 
 use anyhow::anyhow;
 use parking_lot::Mutex;
+use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 use webrtc::data_channel::{DataChannel, DataChannelEvent, RTCDataChannelMessage};
 
 use crate::hardware::usb::storage::{
     append_ft_upload_data, append_upload_data, claim_ft_upload_channel, claim_upload_channel,
     complete_ft_upload, complete_upload, get_ft_upload_progress, get_upload_progress,
-    set_webrtc_read_handler,
 };
 use crate::ip_forward::IpForward;
 use crate::jsonrpc::PROCESSOR;
@@ -16,6 +16,19 @@ use crate::remote_mount;
 use crate::terminal::WebTerminal;
 use crate::web::get_global_app_state;
 use crate::webrtc::{spawn_dc_events, DcCallbacks};
+
+/// Per-channel child of the session parent cancel. If the session is already
+/// gone, return a token that is already cancelled so poll tasks exit promptly.
+async fn session_dc_child(session_id: &str) -> CancellationToken {
+    match get_global_app_state().get_session_by_id(session_id).await {
+        Some(session) => session.dc_child_token(),
+        None => {
+            let cancel = CancellationToken::new();
+            cancel.cancel();
+            cancel
+        }
+    }
+}
 
 /// Handle incoming RPC messages through WebRTC data channel
 // pub async fn handle_rpc_message(msg: DataChannelMessage, session: &Session) {
@@ -35,7 +48,8 @@ pub async fn handle_terminal_channel(channel: Arc<dyn DataChannel>, session_id: 
     let channel_id = channel.id();
     info!("Terminal data channel '{}' (ID: {:?}) established", label, channel_id);
 
-    match WebTerminal::attach_async(channel).await {
+    let dc_cancel = session_dc_child(&session_id).await;
+    match WebTerminal::attach_async(channel, dc_cancel).await {
         Ok(handle) => {
             if let Some(session) = get_global_app_state().get_session_by_id(&session_id).await {
                 if let Err(rejected) = session.install_terminal(handle) {
@@ -68,7 +82,8 @@ pub async fn handle_ip_forward_channel(channel: Arc<dyn DataChannel>, session_id
         }
     };
 
-    if let Err(e) = IpForward::attach_async(channel.clone(), params).await {
+    let dc_cancel = session_dc_child(&session_id).await;
+    if let Err(e) = IpForward::attach_async(channel.clone(), params, dc_cancel).await {
         warn!("Failed to setup IpForward channel '{}': {}", label, e);
         let _ = channel.close().await;
     } else {
@@ -77,7 +92,7 @@ pub async fn handle_ip_forward_channel(channel: Arc<dyn DataChannel>, session_id
 }
 
 /// Handle serial data channel
-pub async fn handle_serial_channel(channel: Arc<dyn DataChannel>) {
+pub async fn handle_serial_channel(channel: Arc<dyn DataChannel>, cancel: CancellationToken) {
     let label = channel.label().await.unwrap_or_default();
     info!("Serial data channel '{}' established", label);
 
@@ -94,6 +109,7 @@ pub async fn handle_serial_channel(channel: Arc<dyn DataChannel>) {
             on_close: Some(Box::new(|| info!("Serial channel closed"))),
             ..Default::default()
         },
+        cancel,
     );
 }
 
@@ -112,7 +128,7 @@ async fn handle_serial_message(msg: RTCDataChannelMessage) {
 /// Handle upload data channels (dynamic channels with upload_ prefix).
 /// This function is already the channel's single task: each chunk and the
 /// final rename run here, in order, before the next event is read.
-pub async fn handle_upload_channel(channel: Arc<dyn DataChannel>) {
+pub async fn handle_upload_channel(channel: Arc<dyn DataChannel>, cancel: CancellationToken) {
     let label = channel.label().await.unwrap_or_default();
     info!("Upload data channel '{}' established", label);
 
@@ -138,6 +154,10 @@ pub async fn handle_upload_channel(channel: Arc<dyn DataChannel>) {
     progress_tick.tick().await;
     loop {
         tokio::select! {
+            biased;
+            _ = cancel.cancelled() => {
+                break;
+            }
             event = channel.poll() => {
                 let Some(event) = event else { break };
                 match event {
@@ -263,7 +283,7 @@ async fn finalize_storage_upload(upload_id: &str) {
     }
 }
 
-pub async fn handle_ft_upload_channel(channel: Arc<dyn DataChannel>) {
+pub async fn handle_ft_upload_channel(channel: Arc<dyn DataChannel>, cancel: CancellationToken) {
     let label = channel.label().await.unwrap_or_default();
     info!("Upload data channel '{}' established", label);
 
@@ -289,6 +309,10 @@ pub async fn handle_ft_upload_channel(channel: Arc<dyn DataChannel>) {
     progress_tick.tick().await;
     loop {
         tokio::select! {
+            biased;
+            _ = cancel.cancelled() => {
+                break;
+            }
             event = channel.poll() => {
                 let Some(event) = event else { break };
                 match event {
@@ -433,26 +457,27 @@ impl DataChannelManager {
     /// Route data channel based on its label
     pub async fn route_data_channel(&self, channel: Arc<dyn DataChannel>, session_id: String) {
         let label = channel.label().await.unwrap_or_default();
+        let dc_cancel = session_dc_child(&session_id).await;
 
         match label.as_str() {
             "rpc" => {
                 info!("Setting up RPC data channel for session: {}", &session_id);
-                self.setup_rpc_channel(channel, session_id).await;
+                self.setup_rpc_channel(channel, session_id, dc_cancel).await;
             }
 
             "input" => {
                 info!("Setting up input data channel for session: {}", &session_id);
-                self.setup_input_channel(channel, session_id).await;
+                self.setup_input_channel(channel, session_id, dc_cancel).await;
             }
 
             "input_unstable" => {
                 info!("Setting up input unstable data channel for session: {}", &session_id);
-                self.setup_input_channel(channel, session_id).await;
+                self.setup_input_channel(channel, session_id, dc_cancel).await;
             }
 
             "disk" => {
                 info!("Setting up disk data channel for session: {}", &session_id);
-                self.setup_disk_channel(channel, session_id).await;
+                self.setup_disk_channel(channel, session_id, dc_cancel).await;
             }
 
             "terminal" => {
@@ -462,16 +487,16 @@ impl DataChannelManager {
 
             "serial" => {
                 info!("Setting up serial data channel");
-                handle_serial_channel(channel).await;
+                handle_serial_channel(channel, dc_cancel).await;
             }
 
             _ if label.starts_with(&self.upload_prefix) => {
                 info!("Setting up upload data channel");
-                tokio::spawn(handle_upload_channel(channel));
+                tokio::spawn(handle_upload_channel(channel, dc_cancel));
             }
 
             _ if label.starts_with(&self.ft_upload_prefix) => {
-                tokio::spawn(handle_ft_upload_channel(channel));
+                tokio::spawn(handle_ft_upload_channel(channel, dc_cancel));
             }
 
             _ if label.starts_with(&self.ip_forward_prefix) => {
@@ -487,7 +512,12 @@ impl DataChannelManager {
         }
     }
 
-    async fn setup_rpc_channel(&self, channel: Arc<dyn DataChannel>, session_id: String) {
+    async fn setup_rpc_channel(
+        &self,
+        channel: Arc<dyn DataChannel>,
+        session_id: String,
+        cancel: CancellationToken,
+    ) {
         // Store the RPC channel globally for this session
         // crate::webrtc::store_rpc_channel(&session.id, channel.clone()).await;
         get_global_app_state()
@@ -540,59 +570,89 @@ impl DataChannelManager {
                 on_message: Some(on_message),
                 ..Default::default()
             },
+            cancel,
         );
     }
 
-    async fn setup_input_channel(&self, channel: Arc<dyn DataChannel>, session_id: String) {
-        spawn_dc_events(
-            channel,
-            DcCallbacks {
-                on_message: Some(Box::new(move |msg: RTCDataChannelMessage| {
-                    let session_id = session_id.clone();
-                    tokio::spawn(async move {
-                        PROCESSOR.handle_input_message(msg, session_id).await;
-                    });
-                })),
-                ..Default::default()
-            },
-        );
+    async fn setup_input_channel(
+        &self,
+        channel: Arc<dyn DataChannel>,
+        session_id: String,
+        cancel: CancellationToken,
+    ) {
+        // Single poll task; await each message so HID reports stay in order.
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => break,
+                    event = channel.poll() => {
+                        let Some(event) = event else { break };
+                        match event {
+                            DataChannelEvent::OnMessage(msg) => {
+                                PROCESSOR.handle_input_message(msg, session_id.clone()).await;
+                            }
+                            DataChannelEvent::OnClose
+                            | DataChannelEvent::OnClosing
+                            | DataChannelEvent::OnError => break,
+                            _ => {}
+                        }
+                    }
+                }
+            }
+        });
     }
 
-    async fn setup_disk_channel(&self, channel: Arc<dyn DataChannel>, session_id: String) {
-        // On open: install sender and bridge
+    async fn setup_disk_channel(
+        &self,
+        channel: Arc<dyn DataChannel>,
+        session_id: String,
+        cancel: CancellationToken,
+    ) {
+        // On open: install sender and bridge owned by this session.
         let ch_for_open = channel.clone();
+        let session_id_open = session_id.clone();
         let on_open = Box::new(move || {
             let ch = ch_for_open.clone();
+            let session_id = session_id_open.clone();
             tokio::spawn(async move {
                 let rt = tokio::runtime::Handle::current();
-                remote_mount::webrtc_disk_set_sender(Arc::new(move |text: &str| {
-                    let ch = ch.clone();
-                    let text = text.to_string();
-                    rt.spawn(async move {
-                        let _ = ch.send_text(&text).await.map_err(|e| anyhow!(e.to_string()));
-                    });
-                    Ok(())
-                }));
-                remote_mount::install_webrtc_disk_bridge();
-                info!("Disk data channel opened and bridge installed");
+                remote_mount::webrtc_disk_set_sender(
+                    session_id.clone(),
+                    Arc::new(move |text: &str| {
+                        let ch = ch.clone();
+                        let text = text.to_string();
+                        rt.spawn(async move {
+                            let _ = ch.send_text(&text).await.map_err(|e| anyhow!(e.to_string()));
+                        });
+                        Ok(())
+                    }),
+                );
+                remote_mount::install_webrtc_disk_bridge(&session_id);
+                info!(
+                    "Disk data channel opened and bridge installed for session {}",
+                    session_id
+                );
             });
         });
 
-        // Forward inbound data to remote_mount
+        // Forward inbound data to remote_mount (owner-filtered).
+        let session_id_msg = session_id.clone();
         let on_message = Box::new(move |msg: RTCDataChannelMessage| {
-            let session_id = session_id.clone();
+            let session_id = session_id_msg.clone();
             tokio::spawn(async move {
                 debug!("disk msg {} bytes (session={})", msg.data.len(), session_id);
-                remote_mount::webrtc_disk_on_message(&msg.data);
+                remote_mount::webrtc_disk_on_message(&session_id, &msg.data);
             });
         });
 
-        // On close: clear sender and handler
+        // On close: clear sender/handler only if this session still owns them.
+        let session_id_close = session_id.clone();
         let on_close = Box::new(move || {
+            let session_id = session_id_close.clone();
             tokio::spawn(async move {
-                info!("Disk data channel closed");
-                remote_mount::webrtc_disk_clear_sender();
-                set_webrtc_read_handler(None);
+                info!("Disk data channel closed for session {}", session_id);
+                remote_mount::clear_webrtc_disk_bridge(&session_id);
             });
         });
         spawn_dc_events(
@@ -603,6 +663,7 @@ impl DataChannelManager {
                 on_close: Some(on_close),
                 ..Default::default()
             },
+            cancel,
         );
     }
 }

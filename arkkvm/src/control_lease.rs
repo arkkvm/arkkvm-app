@@ -9,13 +9,14 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use anyhow::{anyhow, Result};
+use anyhow::Result;
 use serde::Serialize;
 use serde_json::{json, Value};
 use tokio::sync::Mutex;
 use tracing::{debug, info, warn};
 use uuid::Uuid;
 
+use crate::error::{AppError, ErrorCode};
 use crate::jsonrpc::PROCESSOR;
 use crate::session::{Session, SessionRole};
 use crate::web::get_global_app_state;
@@ -332,19 +333,25 @@ pub async fn request_control(session_id: &str) -> Result<Value> {
     let session = app
         .get_session_by_id(session_id)
         .await
-        .ok_or_else(|| anyhow!("session not found"))?;
+        .ok_or_else(|| {
+            AppError::new(ErrorCode::ControlSessionNotFound).with_message("session not found")
+        })?;
     if !app.is_role_slot_holder(session_id).await {
-        return Err(anyhow!("session is not the role slot holder"));
+        return Err(AppError::new(ErrorCode::ControlNotSlotHolder)
+            .with_message("session is not the role slot holder")
+            .into());
     }
 
     let role = session.role;
     if role == SessionRole::Agent
         && !crate::config::get_config_manager().get_mcp_enabled().await
     {
-        return Err(anyhow!(
-            "{}: enable MCP on the device before agent control",
-            MCP_DISABLED
-        ));
+        return Err(AppError::new(ErrorCode::McpDisabled)
+            .with_message(format!(
+                "{}: enable MCP on the device before agent control",
+                MCP_DISABLED
+            ))
+            .into());
     }
     let user_online = role_still_online(SessionRole::User).await;
     let agent_online = role_still_online(SessionRole::Agent).await;
@@ -376,7 +383,9 @@ pub async fn request_control(session_id: &str) -> Result<Value> {
                 // Idempotent: return existing pending.
                 result_view = snapshot(&guard);
             } else {
-                return Err(anyhow!("{}: arbitration already in progress", CONTROL_BUSY));
+                return Err(AppError::new(ErrorCode::ControlBusy)
+                    .with_message(format!("{}: arbitration already in progress", CONTROL_BUSY))
+                    .into());
             }
         } else {
             let policy = match (guard.owner, role) {
@@ -436,7 +445,9 @@ async fn resolve_pending(
     let session = app
         .get_session_by_id(session_id)
         .await
-        .ok_or_else(|| anyhow!("session not found"))?;
+        .ok_or_else(|| {
+            AppError::new(ErrorCode::ControlSessionNotFound).with_message("session not found")
+        })?;
     let responder = session.role;
 
     let mut changed: Option<(Option<SessionRole>, String)> = None;
@@ -445,11 +456,15 @@ async fn resolve_pending(
     {
         let mut guard = LEASE.lock().await;
         let Some(pending) = guard.pending.clone() else {
-            return Err(anyhow!("{}: no pending control request", CONTROL_STALE));
+            return Err(AppError::new(ErrorCode::ControlStale)
+                .with_message(format!("{}: no pending control request", CONTROL_STALE))
+                .into());
         };
         if let Some(id) = request_id {
             if id != pending.request_id {
-                return Err(anyhow!("{}: requestId mismatch", CONTROL_STALE));
+                return Err(AppError::new(ErrorCode::ControlStale)
+                    .with_message(format!("{}: requestId mismatch", CONTROL_STALE))
+                    .into());
             }
         }
         if grant && !can_grant(pending.requester, responder) {
@@ -457,11 +472,13 @@ async fn resolve_pending(
                 "control lease grant refused: {} cannot approve its own arbitration",
                 responder
             );
-            return Err(anyhow!(
-                "{}: requester cannot grant its own arbitration; wait for the user decision or the {}s timeout",
-                CONTROL_DENIED,
-                CONTROL_TIMEOUT.as_secs()
-            ));
+            return Err(AppError::new(ErrorCode::ControlDenied)
+                .with_message(format!(
+                    "{}: requester cannot grant its own arbitration; wait for the user decision or the {}s timeout",
+                    CONTROL_DENIED,
+                    CONTROL_TIMEOUT.as_secs()
+                ))
+                .into());
         }
 
         clear_pending_locked(&mut guard);
@@ -493,12 +510,18 @@ pub async fn take_over_control(session_id: &str) -> Result<Value> {
     let session = app
         .get_session_by_id(session_id)
         .await
-        .ok_or_else(|| anyhow!("session not found"))?;
+        .ok_or_else(|| {
+            AppError::new(ErrorCode::ControlSessionNotFound).with_message("session not found")
+        })?;
     if session.role != SessionRole::User {
-        return Err(anyhow!("only user can takeOverControl"));
+        return Err(AppError::new(ErrorCode::ControlTakeOverUserOnly)
+            .with_message("only user can takeOverControl")
+            .into());
     }
     if !app.is_role_slot_holder(session_id).await {
-        return Err(anyhow!("session is not the user slot holder"));
+        return Err(AppError::new(ErrorCode::ControlNotSlotHolder)
+            .with_message("session is not the user slot holder")
+            .into());
     }
 
     let result_view;
@@ -517,7 +540,9 @@ pub async fn release_control(session_id: &str) -> Result<Value> {
     let session = app
         .get_session_by_id(session_id)
         .await
-        .ok_or_else(|| anyhow!("session not found"))?;
+        .ok_or_else(|| {
+            AppError::new(ErrorCode::ControlSessionNotFound).with_message("session not found")
+        })?;
 
     let user_online = role_still_online(SessionRole::User).await;
     let agent_online = role_still_online(SessionRole::Agent).await;
@@ -526,7 +551,9 @@ pub async fn release_control(session_id: &str) -> Result<Value> {
     {
         let mut guard = LEASE.lock().await;
         if guard.owner != Some(session.role) {
-            return Err(anyhow!("{}: caller is not control owner", CONTROL_DENIED));
+            return Err(AppError::new(ErrorCode::ControlDenied)
+                .with_message(format!("{}: caller is not control owner", CONTROL_DENIED))
+                .into());
         }
         clear_pending_locked(&mut guard);
         new_owner = match session.role {
@@ -606,12 +633,18 @@ pub async fn on_rpc_ready(session: &Arc<Session>) {
     }
 }
 
-/// Map handler errors that carry control codes into JSON-RPC application errors.
-pub fn control_error_data(err: &anyhow::Error) -> Option<Value> {
+/// Transitional mapper for control errors that still carry the legacy code
+/// literal in their text. New code returns `AppError` directly.
+pub fn control_app_error(err: &anyhow::Error) -> Option<AppError> {
     let msg = err.to_string();
-    for code in [CONTROL_DENIED, CONTROL_BUSY, CONTROL_STALE, MCP_DISABLED] {
-        if msg.contains(code) {
-            return Some(json!({ "code": code, "message": msg }));
+    for (code, needle) in [
+        (ErrorCode::ControlDenied, CONTROL_DENIED),
+        (ErrorCode::ControlBusy, CONTROL_BUSY),
+        (ErrorCode::ControlStale, CONTROL_STALE),
+        (ErrorCode::McpDisabled, MCP_DISABLED),
+    ] {
+        if msg.contains(needle) {
+            return Some(AppError::new(code).with_message(msg));
         }
     }
     None
@@ -625,6 +658,14 @@ mod tests {
     async fn timeout_policy_strings() {
         assert_eq!(policy_str(TimeoutPolicy::GrantRequester), "grantRequester");
         assert_eq!(policy_str(TimeoutPolicy::DenyRequester), "denyRequester");
+    }
+
+    #[test]
+    fn legacy_control_strings_map_to_app_error() {
+        let err = anyhow::anyhow!("{}: busy", CONTROL_BUSY);
+        let app = control_app_error(&err).expect("mapped");
+        assert_eq!(app.code, ErrorCode::ControlBusy);
+        assert_eq!(app.code.value(), -11002);
     }
 
     #[tokio::test]

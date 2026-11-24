@@ -1,10 +1,11 @@
 use std::path::{Component, Path, PathBuf};
 use std::sync::OnceLock;
 
-use anyhow::{Context as AnyhowContext, Result, bail};
+use anyhow::{Context as AnyhowContext, Result};
 use serde::Serialize;
 use tokio::fs;
 
+use crate::error::{AppError, ErrorCode};
 use crate::hardware::usb::storage;
 
 const FT_MOUNT_POINT: &str = "/mnt/ft_disk";
@@ -21,15 +22,19 @@ pub struct FtFileInfo {
 
 fn validate_relative_components(relative: &str) -> Result<()> {
     if relative.is_empty() {
-        bail!("empty path");
+        return Err(AppError::new(ErrorCode::FtPathEmpty).with_message("empty path").into());
     }
     for component in Path::new(relative).components() {
         match component {
             Component::ParentDir | Component::CurDir => {
-                bail!("unsafe path component in '{relative}'");
+                return Err(AppError::new(ErrorCode::FtPathUnsafe)
+                    .with_message(format!("unsafe path component in '{relative}'"))
+                    .into());
             }
             Component::RootDir | Component::Prefix(_) => {
-                bail!("absolute path not allowed in '{relative}'");
+                return Err(AppError::new(ErrorCode::FtPathUnsafe)
+                    .with_message(format!("absolute path not allowed in '{relative}'"))
+                    .into());
             }
             Component::Normal(_) => {}
         }
@@ -40,7 +45,7 @@ fn validate_relative_components(relative: &str) -> Result<()> {
 fn normalize_relative_path(path: &str) -> Result<String> {
     let trimmed = path.trim();
     if trimmed.is_empty() {
-        bail!("empty path");
+        return Err(AppError::new(ErrorCode::FtPathEmpty).with_message("empty path").into());
     }
     if trimmed == "/" {
         return Ok(String::new());
@@ -56,11 +61,13 @@ fn normalize_relative_path(path: &str) -> Result<String> {
 fn normalize_filename(name: &str) -> Result<String> {
     let trimmed = name.trim();
     if trimmed.is_empty() {
-        bail!("empty name");
+        return Err(AppError::new(ErrorCode::FtPathEmpty).with_message("empty name").into());
     }
     validate_relative_components(trimmed)?;
     if trimmed.contains('/') || trimmed.contains('\\') {
-        bail!("name must not contain directory separators");
+        return Err(AppError::new(ErrorCode::FtPathUnsafe)
+            .with_message("name must not contain directory separators")
+            .into());
     }
     Ok(trimmed.to_string())
 }
@@ -82,9 +89,10 @@ fn build_relative_file_path(path: &str, name: &str) -> Result<String> {
 }
 
 async fn ensure_ft_mounted() -> Result<()> {
-    storage::fs_info_with_file_img()
-        .await
-        .context("file transfer filesystem is not mounted")?;
+    storage::fs_info_with_file_img().await.map_err(|_| {
+        AppError::new(ErrorCode::FtVolumeNotMounted)
+            .with_message("file transfer filesystem is not mounted")
+    })?;
     Ok(())
 }
 
@@ -107,16 +115,22 @@ pub async fn resolve_ft_file_path(path: &str, name: &str) -> Result<PathBuf> {
 
     let metadata = fs::metadata(&candidate)
         .await
-        .with_context(|| "file not found")?;
+        .map_err(|_| {
+            AppError::new(ErrorCode::FtFileNotFound).with_message("file not found")
+        })?;
     if !metadata.is_file() {
-        bail!("not a regular file");
+        return Err(AppError::new(ErrorCode::FtNotRegularFile)
+            .with_message("not a regular file")
+            .into());
     }
 
     let resolved = fs::canonicalize(&candidate)
         .await
         .with_context(|| "failed to resolve file path")?;
     if !resolved.starts_with(&base) {
-        bail!("path outside allowed directory");
+        return Err(AppError::new(ErrorCode::FtPathOutsideRoot)
+            .with_message("path outside allowed directory")
+            .into());
     }
     Ok(resolved)
 }

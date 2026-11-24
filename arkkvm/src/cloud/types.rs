@@ -50,26 +50,25 @@ impl std::str::FromStr for CloudConnectionState {
     }
 }
 
-/// Cloud registration request.
-///
-/// De-providerized (doc auth-analysis/05 §2.1): the request carries ONLY the
-/// cloud-issued tempToken — no IdP material. Legacy frontends still POST
-/// `oidcGoogle`/`clientId`; serde ignores unknown fields, so old webapps keep
-/// working unchanged. The device trusts the cloud (the TLS response of
-/// POST /devices/token is the authorization assertion), never the user's IdP.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// Cloud-approved binding token tied to a pending firmware-held verifier.
+/// The cloud endpoint is taken from the pending request, never from the browser.
+#[derive(Clone, Serialize, Deserialize)]
 pub struct CloudRegisterRequest {
     #[serde(alias = "tempToken")]
     pub token: String,
-    #[serde(rename = "cloudApi", alias = "cloud_api", default)]
-    pub cloud_api: String,
+    #[serde(rename = "requestId")]
+    pub request_id: String,
 }
 
 /// Token exchange request for cloud API
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct TokenExchangeRequest {
     #[serde(rename = "tempToken")]
     pub temp_token: String,
+    #[serde(rename = "requestId")]
+    pub request_id: String,
+    #[serde(rename = "codeVerifier")]
+    pub code_verifier: String,
 }
 
 /// Token exchange response from cloud API
@@ -114,6 +113,8 @@ pub struct IceServerCred {
 /// sending `oidcGoogle` are fine — serde drops unknown fields.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WebRTCSessionRequest {
+    #[serde(default, rename = "authorizationExpiresAt")]
+    pub authorization_expires_at: u64,
     pub sd: String,
     pub ip: Option<String>,
     #[serde(default, rename = "iceServers")]

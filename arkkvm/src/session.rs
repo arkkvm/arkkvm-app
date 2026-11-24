@@ -7,7 +7,8 @@ use anyhow::anyhow;
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use tokio::sync::RwLock;
-use tracing::info;
+use tokio_util::sync::CancellationToken;
+use tracing::{info, warn};
 use webrtc::data_channel::{DataChannel, RTCDataChannelInit};
 use webrtc::media_stream::track_local::static_sample::TrackLocalStaticSample;
 use webrtc::peer_connection::{PeerConnection, RTCIceConnectionState};
@@ -84,6 +85,11 @@ pub struct Session {
     pub created_at: std::time::Instant,
     /// Local WebTerminal (`label=terminal`); stopped on session teardown.
     terminal: Mutex<TerminalSlot>,
+    /// Parent cancel for all session DataChannel poll loops. Only
+    /// [`Self::cancel_data_channels`] cancels this token; per-channel work
+    /// must use [`Self::dc_child_token`] so a single DC close cannot tear down
+    /// every poll on the session.
+    dc_cancel: CancellationToken,
 }
 
 impl fmt::Debug for Session {
@@ -142,7 +148,19 @@ impl Session {
             username_fragment: RwLock::new(None),
             created_at: std::time::Instant::now(),
             terminal: Mutex::new(TerminalSlot::Open(None)),
+            dc_cancel: CancellationToken::new(),
         }
+    }
+
+    /// Cancel all DataChannel poll loops attached to this session.
+    pub fn cancel_data_channels(&self) {
+        self.dc_cancel.cancel();
+    }
+
+    /// Per-channel child of [`Self::dc_cancel`]. Cancelling the child does not
+    /// cancel the parent; cancelling the parent cancels every child.
+    pub fn dc_child_token(&self) -> CancellationToken {
+        self.dc_cancel.child_token()
     }
 
     /// Attach or replace the WebTerminal handle.
@@ -183,8 +201,11 @@ impl Session {
 
         // Decode base64 encoded offer
         let offer_bytes = general_purpose::STANDARD.decode(offer_str)?;
-        let offer: webrtc::peer_connection::RTCSessionDescription =
+        let mut offer: webrtc::peer_connection::RTCSessionDescription =
             serde_json::from_slice(&offer_bytes)?;
+
+        // Rewrite .local ICE candidate addresses via mdns-sd (rtc mDNS is Disabled).
+        offer.sdp = crate::network::mdns::resolver::rewrite_sdp_mdns_addresses(&offer.sdp).await;
 
         let Some(peer_conn) = &self.peer_connection else {
             anyhow::bail!("No peer connection available for session: {}", self.id);
@@ -221,8 +242,22 @@ impl Session {
     /// Add ICE candidate to the peer connection
     pub async fn add_ice_candidate(&self, candidate_str: &str) -> anyhow::Result<()> {
         // Parse JSON formatted ICE candidate
-        let candidate: webrtc::peer_connection::RTCIceCandidateInit =
+        let mut candidate: webrtc::peer_connection::RTCIceCandidateInit =
             serde_json::from_str(candidate_str)?;
+
+        // Rewrite .local address; skip candidate if resolve fails.
+        match crate::network::mdns::resolver::rewrite_ice_candidate_string(&candidate.candidate)
+            .await
+        {
+            Some(rewritten) => candidate.candidate = rewritten,
+            None => {
+                warn!(
+                    "Skipping ICE candidate with unresolved .local address for session: {}",
+                    self.id
+                );
+                return Ok(());
+            }
+        }
 
         if let Some(peer_conn) = &self.peer_connection {
             peer_conn.add_ice_candidate(candidate).await?;
@@ -256,5 +291,41 @@ impl Session {
 
     pub async fn remove_channel(&self, label: &String) {
         self.channel_cache.write().await.remove(label);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cancel_data_channels_cancels_children_only_via_parent() {
+        let session = Session::new("test-session".into());
+        let child_a = session.dc_child_token();
+        let child_b = session.dc_child_token();
+
+        assert!(!child_a.is_cancelled());
+        assert!(!child_b.is_cancelled());
+
+        // Cancelling one child must not cancel siblings or the parent fan-out.
+        child_a.cancel();
+        assert!(child_a.is_cancelled());
+        assert!(!child_b.is_cancelled());
+
+        session.cancel_data_channels();
+        assert!(child_b.is_cancelled());
+
+        // New children created after parent cancel are already cancelled.
+        let child_c = session.dc_child_token();
+        assert!(child_c.is_cancelled());
+    }
+
+    #[test]
+    fn cancel_data_channels_is_idempotent() {
+        let session = Session::new("test-session".into());
+        let child = session.dc_child_token();
+        session.cancel_data_channels();
+        session.cancel_data_channels();
+        assert!(child.is_cancelled());
     }
 }

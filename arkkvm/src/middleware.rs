@@ -14,8 +14,25 @@ use crate::session::SessionRole;
 #[derive(Debug, Clone, Copy)]
 pub struct AuthenticatedRole(pub Option<SessionRole>);
 
+/// HTTPS (and legacy) user session cookie. Set with `Secure` on HTTPS login.
 pub const AUTH_COOKIE_USER: &str = "authToken";
+/// HTTPS (and legacy) agent session cookie. Set with `Secure` on HTTPS login.
 pub const AUTH_COOKIE_AGENT: &str = "authTokenAgent";
+/// HTTP-only user session cookie. Separate name avoids Chrome blocking overwrite of Secure `authToken`.
+pub const AUTH_COOKIE_USER_HTTP: &str = "authTokenHttp";
+/// HTTP-only agent session cookie.
+pub const AUTH_COOKIE_AGENT_HTTP: &str = "authTokenAgentHttp";
+
+/// Cookie name for a role on the given protocol.
+/// HTTPS keeps legacy names; HTTP uses `*Http` names so Secure cookies are not overwritten.
+pub fn auth_cookie_name_for_role(role: SessionRole, is_https: bool) -> &'static str {
+    match (role, is_https) {
+        (SessionRole::User, true) => AUTH_COOKIE_USER,
+        (SessionRole::Agent, true) => AUTH_COOKIE_AGENT,
+        (SessionRole::User, false) => AUTH_COOKIE_USER_HTTP,
+        (SessionRole::Agent, false) => AUTH_COOKIE_AGENT_HTTP,
+    }
+}
 
 /// Extract Basic Auth credentials from Authorization header
 fn extract_basic_auth(auth_header: &str) -> Option<(String, String)> {
@@ -56,38 +73,81 @@ pub async fn auth_middleware(
         return;
     }
 
-    let has_user = req.cookie(AUTH_COOKIE_USER).is_some();
-    let has_agent = req.cookie(AUTH_COOKIE_AGENT).is_some();
+    let is_https = request_is_https(req);
+    let user_cookie = auth_cookie_name_for_role(SessionRole::User, is_https);
+    let agent_cookie = auth_cookie_name_for_role(SessionRole::Agent, is_https);
+
+    let has_user = req.cookie(user_cookie).is_some();
+    let has_agent = req.cookie(agent_cookie).is_some();
 
     if has_user && has_agent {
-        warn!("Authentication failed: both authToken and authTokenAgent present");
+        warn!(
+            "Authentication failed: both {} and {} present",
+            user_cookie, agent_cookie
+        );
         res.status_code(StatusCode::BAD_REQUEST);
         res.render(Json(json!({"error": "Ambiguous auth cookies"})));
         ctrl.skip_rest();
         return;
     }
 
-    if let Some(auth_cookie) = req.cookie(AUTH_COOKIE_USER) {
+    if let Some(auth_cookie) = req.cookie(user_cookie) {
         let auth_token = auth_cookie.value();
         if config_manager
             .validate_auth_token_for_role(SessionRole::User, auth_token)
             .await
         {
-            debug!("Authentication successful: valid user auth token");
+            debug!("Authentication successful: valid user auth token ({user_cookie})");
             depot.inject(AuthenticatedRole(Some(SessionRole::User)));
             return;
         }
     }
 
-    if let Some(auth_cookie) = req.cookie(AUTH_COOKIE_AGENT) {
+    if let Some(auth_cookie) = req.cookie(agent_cookie) {
         let auth_token = auth_cookie.value();
         if config_manager
             .validate_auth_token_for_role(SessionRole::Agent, auth_token)
             .await
         {
-            debug!("Authentication successful: valid agent auth token");
+            debug!("Authentication successful: valid agent auth token ({agent_cookie})");
             depot.inject(AuthenticatedRole(Some(SessionRole::Agent)));
             return;
+        }
+    }
+
+    // HTTP legacy: pre-isolation sessions still use authToken / authTokenAgent without Secure.
+    // Secure cookies are not sent on HTTP, so this only accepts leftover non-Secure names.
+    if !is_https {
+        let legacy_user = req.cookie(AUTH_COOKIE_USER).is_some();
+        let legacy_agent = req.cookie(AUTH_COOKIE_AGENT).is_some();
+        if legacy_user && legacy_agent {
+            warn!("Authentication failed: both legacy authToken and authTokenAgent present");
+            res.status_code(StatusCode::BAD_REQUEST);
+            res.render(Json(json!({"error": "Ambiguous auth cookies"})));
+            ctrl.skip_rest();
+            return;
+        }
+        if let Some(auth_cookie) = req.cookie(AUTH_COOKIE_USER) {
+            let auth_token = auth_cookie.value();
+            if config_manager
+                .validate_auth_token_for_role(SessionRole::User, auth_token)
+                .await
+            {
+                debug!("Authentication successful: valid legacy user auth token");
+                depot.inject(AuthenticatedRole(Some(SessionRole::User)));
+                return;
+            }
+        }
+        if let Some(auth_cookie) = req.cookie(AUTH_COOKIE_AGENT) {
+            let auth_token = auth_cookie.value();
+            if config_manager
+                .validate_auth_token_for_role(SessionRole::Agent, auth_token)
+                .await
+            {
+                debug!("Authentication successful: valid legacy agent auth token");
+                depot.inject(AuthenticatedRole(Some(SessionRole::Agent)));
+                return;
+            }
         }
     }
 
@@ -326,4 +386,32 @@ fn apply_security_headers(req: &Request, res: &mut Response) {
     }
 
     headers.remove(SERVER);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn auth_cookie_names_are_protocol_isolated() {
+        assert_eq!(
+            auth_cookie_name_for_role(SessionRole::User, false),
+            AUTH_COOKIE_USER_HTTP
+        );
+        assert_eq!(
+            auth_cookie_name_for_role(SessionRole::Agent, false),
+            AUTH_COOKIE_AGENT_HTTP
+        );
+        assert_eq!(
+            auth_cookie_name_for_role(SessionRole::User, true),
+            AUTH_COOKIE_USER
+        );
+        assert_eq!(
+            auth_cookie_name_for_role(SessionRole::Agent, true),
+            AUTH_COOKIE_AGENT
+        );
+        // HTTP and HTTPS must not share names (Secure overwrite conflict).
+        assert_ne!(AUTH_COOKIE_USER, AUTH_COOKIE_USER_HTTP);
+        assert_ne!(AUTH_COOKIE_AGENT, AUTH_COOKIE_AGENT_HTTP);
+    }
 }

@@ -13,14 +13,20 @@
 
         println!("cargo:rerun-if-changed=../proto/usb_devices.proto");
 
+        let mut protos = vec!["../proto/usb_devices.proto"];
+        if env::var("CARGO_FEATURE_MONITOR").is_ok() {
+            println!("cargo:rerun-if-changed=../proto/monitor.proto");
+            protos.push("../proto/monitor.proto");
+        }
+
         let protoc = protoc_bin_vendored::protoc_bin_path().expect("vendored protoc");
         unsafe { env::set_var("PROTOC", protoc) };
 
         let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR"));
         prost_build::Config::new()
             .out_dir(&out_dir)
-            .compile_protos(&["../proto/usb_devices.proto"], &["../proto/"])
-            .expect("compile usb_devices.proto");
+            .compile_protos(&protos, &["../proto/"])
+            .expect("compile protos");
     }
 
     /// Cross-compilation utilities for C code integration

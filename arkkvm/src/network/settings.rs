@@ -6,6 +6,7 @@ use reqwest::Url;
 use tracing::{info, warn};
 
 use crate::cloud::manager::get_cloud_manager;
+use crate::error::{AppError, ErrorCode};
 use crate::config::get_config_manager;
 use crate::config::types::{IpV4Mod, IpV6Mod, NetworkConfig, VlanSettings};
 use crate::network::network_conf::{self, NETWORK_CONF};
@@ -226,20 +227,30 @@ fn validate_flat_ipv4(config: &NetworkConfig) -> Result<()> {
         return Ok(());
     }
     let Some(static_ipv4) = &config.static_ipv4 else {
-        return Err(anyhow::anyhow!("Static IPv4 mode missing static IP configuration"));
+        return Err(AppError::new(ErrorCode::NetStaticIpv4Incomplete)
+            .with_message("Static IPv4 mode missing static IP configuration")
+            .into());
     };
     if !check_valid_ipv4(static_ipv4.ip_address.as_str()) {
-        return Err(anyhow::anyhow!("Invalid IPv4 address: {}", static_ipv4.ip_address));
+        return Err(AppError::new(ErrorCode::NetInvalidIpv4)
+            .with_message(format!("Invalid IPv4 address: {}", static_ipv4.ip_address))
+            .into());
     }
     if !check_valid_ipv4(static_ipv4.subnet_mask.as_str()) {
-        return Err(anyhow::anyhow!("Invalid subnet mask: {}", static_ipv4.subnet_mask));
+        return Err(AppError::new(ErrorCode::NetInvalidSubnet)
+            .with_message(format!("Invalid subnet mask: {}", static_ipv4.subnet_mask))
+            .into());
     }
     if !check_valid_ipv4(static_ipv4.gateway.as_str()) {
-        return Err(anyhow::anyhow!("Invalid gateway: {}", static_ipv4.gateway));
+        return Err(AppError::new(ErrorCode::NetInvalidGateway)
+            .with_message(format!("Invalid gateway: {}", static_ipv4.gateway))
+            .into());
     }
     for dns in &static_ipv4.dns_servers {
         if !check_valid_ipv4(dns.as_str()) {
-            return Err(anyhow::anyhow!("Invalid DNS server: {dns}"));
+            return Err(AppError::new(ErrorCode::NetInvalidDns)
+                .with_message(format!("Invalid DNS server: {dns}"))
+                .into());
         }
     }
     Ok(())
@@ -250,14 +261,20 @@ fn validate_flat_ipv6(config: &NetworkConfig) -> Result<()> {
         return Ok(());
     }
     let Some(static_ipv6) = &config.static_ipv6 else {
-        return Err(anyhow::anyhow!("Static IPv6 mode missing static IP configuration"));
+        return Err(AppError::new(ErrorCode::NetInvalidIpv6)
+            .with_message("Static IPv6 mode missing static IP configuration")
+            .into());
     };
     if !check_valid_ipv6(static_ipv6.ip_address.as_str()) {
-        return Err(anyhow::anyhow!("Invalid IPv6 address: {}", static_ipv6.ip_address));
+        return Err(AppError::new(ErrorCode::NetInvalidIpv6)
+            .with_message(format!("Invalid IPv6 address: {}", static_ipv6.ip_address))
+            .into());
     }
     for dns in &static_ipv6.dns_servers {
         if !check_valid_ipv6(dns.as_str()) {
-            return Err(anyhow::anyhow!("Invalid DNS server: {dns}"));
+            return Err(AppError::new(ErrorCode::NetInvalidDns)
+                .with_message(format!("Invalid DNS server: {dns}"))
+                .into());
         }
     }
     Ok(())
@@ -273,7 +290,9 @@ fn update_proxy(proxy: &Option<String>) -> Result<()> {
             unsafe { env::remove_var(VAR_KEY_PROXY_HTTP) };
             unsafe { env::remove_var(VAR_KEY_PROXY_HTTPS) };
             warn!("Invalid proxy URL: {proxy}");
-            return Err(anyhow::anyhow!("Invalid proxy URL: {proxy}"));
+            return Err(AppError::new(ErrorCode::NetInvalidProxyUrl)
+                .with_message(format!("Invalid proxy URL: {proxy}"))
+                .into());
         }
     } else {
         unsafe { env::remove_var(VAR_KEY_PROXY_HTTP) };

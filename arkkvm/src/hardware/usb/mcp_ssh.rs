@@ -3,11 +3,12 @@
 //! Preference (`usb_devices.relative_mouse` / `microphone`) is preserved while SSH is on;
 //! only the sidecar apply payload is forced off. Closing SSH re-applies preference.
 
-use anyhow::{Result, bail};
+use anyhow::Result;
 use tracing::{info, warn};
 
 use crate::config::get_config_manager;
 use crate::config::types::UsbDevices;
+use crate::error::{AppError, ErrorCode};
 use crate::hardware::usb::{self, USB_RECONCILE_LOCK};
 use crate::services;
 
@@ -163,7 +164,9 @@ pub async fn set_ssh_forwarding(enabled: bool) -> Result<()> {
     let prev = config.get_ssh_forwarding_enabled().await;
 
     if enabled && !mcp {
-        bail!("mcp_disabled: enable MCP before SSH Forwarding");
+        return Err(AppError::new(ErrorCode::UsbMcpDisabledForSsh)
+            .with_message("mcp_disabled: enable MCP before SSH Forwarding")
+            .into());
     }
     if enabled == prev {
         return Ok(());

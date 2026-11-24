@@ -21,6 +21,7 @@ use tracing::{debug, error, info, warn};
 use crate::cloud::manager::{PUBLIC_KEY, get_cloud_manager};
 use crate::cloud::{CloudManager, OtaInfo};
 use crate::common;
+use crate::error::{AppError, ErrorCode};
 use crate::config::get_config_manager;
 use crate::hardware::usb;
 use crate::jsonrpc::handlers::RebootParams;
@@ -137,7 +138,9 @@ pub async fn power_on_ota_update() {
 pub async fn check_update(by_user: bool) -> Result<UpdateInfo> {
     let auto_update = get_auto_update().await;
     if !by_user && !auto_update {
-        return Err(anyhow!("Auto update is disabled"));
+        return Err(AppError::new(ErrorCode::OtaAutoUpdateDisabled)
+            .with_message("Auto update is disabled")
+            .into());
     }
 
     let current_version = get_current_version(false).await?;
@@ -470,14 +473,14 @@ fn verify_package(system_hash_signature: &str, original: &str) -> Result<()> {
         .map_err(|e| anyhow!("PUBLIC_KEY parse: {}", e))?;
     let sig_bytes = base64::engine::general_purpose::STANDARD
         .decode(system_hash_signature.trim())
-        .map_err(|e| anyhow!("signature base64 decode: {}", e))?;
+        .map_err(|e| AppError::new(ErrorCode::OtaSignatureInvalid).with_message(format!("signature base64 decode: {}", e)))?;
 
     let sig = Signature::try_from(sig_bytes.as_slice())
-        .map_err(|e| anyhow!("signature decode: {}", e))?;
+        .map_err(|e| AppError::new(ErrorCode::OtaSignatureInvalid).with_message(format!("signature decode: {}", e)))?;
     let verifying_key = VerifyingKey::<Sha256>::new(pub_key);
     verifying_key
         .verify(original.as_bytes(), &sig)
-        .map_err(|e| anyhow!("failed to verify: {}", e))?;
+        .map_err(|e| AppError::new(ErrorCode::OtaSignatureInvalid).with_message(format!("failed to verify: {}", e)))?;
     Ok(())
 }
 
@@ -486,7 +489,9 @@ async fn try_install() -> Result<()> {
 
     if OTA_UPDATEING.load(Ordering::Relaxed) {
         warn!("try_install: Update already in progress, aborting");
-        return Err(anyhow!("Update already in progress"));
+        return Err(AppError::new(ErrorCode::OtaUpdateInProgress)
+            .with_message("Update already in progress")
+            .into());
     }
 
     OTA_UPDATEING.store(true, Ordering::Relaxed);

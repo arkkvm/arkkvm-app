@@ -105,84 +105,83 @@ impl Mdns {
         }
 
         let listen_options = self.listen_options.read().await;
+        let advertise = listen_options.ipv4 || listen_options.ipv6;
 
-        if !listen_options.ipv4 && !listen_options.ipv6 {
-            info!("mDNS server disabled");
-            return Ok(());
-        }
-
-        let open_ifaces = crate::network::vlan::open_l3_ifaces().await;
-        let interface_kinds: Vec<IfKind> = open_ifaces
-            .iter()
-            .map(|name| IfKind::Name(name.clone()))
-            .collect();
-        info!(
-            "mDNS binding interfaces: {:?}",
-            open_ifaces
-        );
-
-        // Create mDNS service daemon
+        // Always keep a daemon alive so .local ICE candidates can be resolved via
+        // mdns-sd even when service advertisement is disabled.
         let daemon = ServiceDaemon::new()?;
         let monitor = daemon.monitor()?;
 
         let local_names = self.local_names.read().await;
         let domain = self.domain.read().await.clone();
-        let mut service_infos = Vec::new();
 
-        // Create service info for each local name
-        for name in local_names.iter() {
-            let hostname = fqdn::build_network_fqdn(name, &domain).await?;
-            let device_id = crate::config::get_config_manager()
-                .get()
-                .await
-                .device_id
-                .clone();
-            let properties: std::collections::HashMap<String, String> = [
-                ("hostname", hostname.as_str()),
-                ("product", "arkkvm"),
-                ("device_id", device_id.as_str()),
-            ]
-            .iter()
-            .map(|(k, v)| (k.to_string(), v.to_string()))
-            .collect();
+        if advertise {
+            let open_ifaces = crate::network::vlan::open_l3_ifaces().await;
+            let interface_kinds: Vec<IfKind> = open_ifaces
+                .iter()
+                .map(|name| IfKind::Name(name.clone()))
+                .collect();
+            info!("mDNS binding interfaces: {:?}", open_ifaces);
 
-            if listen_options.ipv4 {
-                let mut service_info = ServiceInfo::new(
-                    &self.v4_service_type,
-                    &self.v4_service_name,
-                    &hostname,
-                    "",
-                    self.v4_port,
-                    properties.clone(),
-                )?
-                .enable_addr_auto();
-                service_info.set_interfaces(interface_kinds.clone());
-                service_infos.push(service_info);
+            let mut service_infos = Vec::new();
+            for name in local_names.iter() {
+                let hostname = fqdn::build_network_fqdn(name, &domain).await?;
+                let device_id = crate::config::get_config_manager()
+                    .get()
+                    .await
+                    .device_id
+                    .clone();
+                let properties: std::collections::HashMap<String, String> = {
+                    let mut map: std::collections::HashMap<String, String> = [
+                        ("hostname", hostname.as_str()),
+                        ("product", "arkkvm"),
+                        ("device_id", device_id.as_str()),
+                    ]
+                    .iter()
+                    .map(|(k, v)| (k.to_string(), v.to_string()))
+                    .collect();
+                    map
+                };
+
+                if listen_options.ipv4 {
+                    let mut service_info = ServiceInfo::new(
+                        &self.v4_service_type,
+                        &self.v4_service_name,
+                        &hostname,
+                        "",
+                        self.v4_port,
+                        properties.clone(),
+                    )?
+                    .enable_addr_auto();
+                    service_info.set_interfaces(interface_kinds.clone());
+                    service_infos.push(service_info);
+                }
+
+                if listen_options.ipv6 {
+                    let mut service_info = ServiceInfo::new(
+                        &self.v6_service_type,
+                        &self.v6_service_name,
+                        &hostname,
+                        "",
+                        self.v6_port,
+                        properties,
+                    )?
+                    .enable_addr_auto();
+                    service_info.set_interfaces(interface_kinds.clone());
+                    service_infos.push(service_info);
+                }
             }
 
-            if listen_options.ipv6 {
-                let mut service_info = ServiceInfo::new(
-                    &self.v6_service_type,
-                    &self.v6_service_name,
-                    &hostname,
-                    "",
-                    self.v6_port,
-                    properties,
-                )?
-                .enable_addr_auto();
-                service_info.set_interfaces(interface_kinds.clone());
-                service_infos.push(service_info);
+            if service_infos.is_empty() {
+                error!("No mDNS services configured for registration");
+                return Err(anyhow!("No mDNS services configured for registration"));
             }
-        }
 
-        if service_infos.is_empty() {
-            error!("No mDNS services configured for registration");
-            return Err(anyhow!("No mDNS services configured for registration"));
-        }
-
-        // Register all services
-        for service_info in service_infos {
-            daemon.register(service_info)?;
+            for service_info in service_infos {
+                daemon.register(service_info)?;
+            }
+        } else {
+            info!("mDNS advertisement disabled; daemon kept for .local resolution only");
         }
 
         let runtime = tokio::runtime::Handle::try_current().ok();
@@ -199,8 +198,13 @@ impl Mdns {
                                 if let Some(rt) = runtime.as_ref() {
                                     let fqdn = change.new_name.clone();
                                     rt.spawn(async move {
-                                        if let Err(e) = crate::web::reload_tls_config_with_fqdn(&fqdn).await {
-                                            warn!("Failed to reload TLS after mDNS NameChange: {:?}", e);
+                                        if let Err(e) =
+                                            crate::web::reload_tls_config_with_fqdn(&fqdn).await
+                                        {
+                                            warn!(
+                                                "Failed to reload TLS after mDNS NameChange: {:?}",
+                                                e
+                                            );
                                         }
                                     });
                                 }
@@ -224,10 +228,16 @@ impl Mdns {
             local_names = ?*local_names,
             ipv4 = listen_options.ipv4,
             ipv6 = listen_options.ipv6,
+            advertise,
             "mDNS server started"
         );
 
         Ok(())
+    }
+
+    /// Clone of the running mdns-sd daemon handle, if any.
+    pub async fn daemon_handle(&self) -> Option<ServiceDaemon> {
+        self.service.read().await.clone()
     }
 
     /// Stop mDNS server

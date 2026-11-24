@@ -1,3 +1,4 @@
+pub(crate) mod authorization;
 pub mod manager;
 pub mod signaling_frame;
 pub mod types;

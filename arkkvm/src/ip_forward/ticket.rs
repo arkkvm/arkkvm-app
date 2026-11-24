@@ -15,9 +15,10 @@ pub const MAX_PENDING_PER_SESSION: usize = 4;
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct StartIpForwardParams {
-    /// `"usb"` resolves controlled-host IP from USB DHCP; mutually exclusive with `host`.
+    /// Must be `"usb"`: peer IP comes from USB DHCP. Any other/missing value is rejected.
     #[serde(default)]
     pub target: Option<String>,
+    /// Kept for protocol compatibility; non-empty values are rejected.
     #[serde(default)]
     pub host: Option<String>,
     pub port: u16,

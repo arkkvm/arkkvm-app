@@ -2,13 +2,14 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use anyhow::{Result, anyhow};
+use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use tokio::sync::{OnceCell, RwLock};
 use tokio::time::Instant;
 use tracing::{error, info, warn};
 
 use crate::config::get_config_manager;
+use crate::error::{AppError, ErrorCode};
 use crate::hardware::usb;
 use crate::webrtc::has_any_session;
 
@@ -44,7 +45,9 @@ pub async fn init() -> Result<()> {
 pub fn get_jiggler_enabled() -> Result<bool> {
     let Some(jiggler) = JIGGLER.get() else {
         error!("Jiggler not initialized");
-        return Err(anyhow!("Jiggler not initialized"));
+        return Err(AppError::new(ErrorCode::JigglerNotInit)
+            .with_message("Jiggler not initialized")
+            .into());
     };
     Ok(jiggler.get_enable())
 }
@@ -52,7 +55,9 @@ pub fn get_jiggler_enabled() -> Result<bool> {
 pub async fn get_jiggler_config() -> Result<JigglerConfig> {
     let Some(jiggler) = JIGGLER.get() else {
         error!("Jiggler not initialized");
-        return Err(anyhow!("Jiggler not initialized"));
+        return Err(AppError::new(ErrorCode::JigglerNotInit)
+            .with_message("Jiggler not initialized")
+            .into());
     };
     Ok(jiggler.get_config().await)
 }
@@ -60,19 +65,25 @@ pub async fn get_jiggler_config() -> Result<JigglerConfig> {
 pub async fn set_jigglers(enable: bool) -> Result<()> {
     let Some(jiggler) = JIGGLER.get() else {
         error!("Jiggler not initialized");
-        return Err(anyhow!("Jiggler not initialized"));
+        return Err(AppError::new(ErrorCode::JigglerNotInit)
+            .with_message("Jiggler not initialized")
+            .into());
     };
     jiggler.set_enable(enable).await
 }
 
 pub async fn set_jiggler_config(jiggler_config: JigglerConfig) -> Result<()> {
     if jiggler_config.inactivity_limit_seconds < INACTIVITY_LIMIT_MIN {
-        return Err(anyhow!("Inactivity limit must be at least 30 seconds"));
+        return Err(AppError::new(ErrorCode::JigglerInactivityTooLow)
+            .with_message("Inactivity limit must be at least 30 seconds")
+            .into());
     }
 
     let Some(jiggler) = JIGGLER.get() else {
         error!("Jiggler not initialized");
-        return Err(anyhow!("Jiggler not initialized"));
+        return Err(AppError::new(ErrorCode::JigglerNotInit)
+            .with_message("Jiggler not initialized")
+            .into());
     };
 
     jiggler.set_config(jiggler_config).await

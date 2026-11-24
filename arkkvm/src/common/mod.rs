@@ -7,9 +7,6 @@ use crate::cloud::CloudManager;
 pub mod log;
 pub mod panic_handler;
 
-#[cfg(feature = "env_dev")]
-pub mod kmsg;
-
 const CAT_CMD: &str = "cat";
 const SYSTEM_VERSION_FILE: &str = "/etc/version/system";
 

@@ -1,16 +1,21 @@
 use std::str::FromStr;
 
-use anyhow::{Result, anyhow};
+use anyhow::Result;
 use macaddr::MacAddr6;
 use tokio::net::UdpSocket;
 use tracing::{info, warn};
+
+use crate::error::{AppError, ErrorCode};
 
 pub const DEFAULT_WOL_BROADCAST_ADDRESS: &str = "255.255.255.255";
 pub const DEFAULT_WOL_PORT: u16 = 9;
 
 /// Build a standard Magic Packet: 6x 0xFF + 16 repetitions of the MAC.
 pub fn build_magic_packet(mac_address: &str) -> Result<Vec<u8>> {
-    let mac = MacAddr6::from_str(mac_address).map_err(|e| anyhow!("invalid MAC address: {}", e))?;
+    let mac = MacAddr6::from_str(mac_address).map_err(|e| {
+        AppError::new(ErrorCode::WolInvalidMac)
+            .with_message(format!("invalid MAC address: {}", e))
+    })?;
 
     let mut packet: Vec<u8> = Vec::with_capacity(6 + 16 * 6);
     packet.extend_from_slice(&[0xFF; 6]);
@@ -47,7 +52,9 @@ pub async fn send_magic_packet(
     // Use UDP broadcast. Bind ephemeral local port.
     let socket = UdpSocket::bind(("0.0.0.0", 0)).await?;
     if let Err(e) = socket.set_broadcast(true) {
-        return Err(anyhow!("enable broadcast failed: {}", e));
+        return Err(AppError::new(ErrorCode::WolBroadcastFailed)
+            .with_message(format!("enable broadcast failed: {}", e))
+            .into());
     }
 
     let target = (broadcast_address, port);

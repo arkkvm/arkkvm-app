@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 use tracing::{info, warn};
 
 use crate::cert;
+use crate::error::{AppError, ErrorCode};
 use crate::config::get_config_manager;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -149,7 +150,9 @@ fn get_tls_mode_from_state(state: &TlsState) -> anyhow::Result<TlsMode> {
             let certificate = state.certificate.clone().unwrap_or_default().trim().to_owned();
             let private_key = state.private_key.clone().unwrap_or_default().trim().to_owned();
             if certificate.is_empty() || private_key.is_empty() {
-                anyhow::bail!("certificate and private key are required for custom mode");
+                return Err(AppError::new(ErrorCode::TlsModeInvalid)
+                    .with_message("certificate and private key are required for custom mode")
+                    .into());
             }
 
             // Validate certificate and private key using rustls
@@ -157,7 +160,11 @@ fn get_tls_mode_from_state(state: &TlsState) -> anyhow::Result<TlsMode> {
 
             Ok(TlsMode::Custom(certificate, private_key))
         }
-        _ => anyhow::bail!(format!("invalid TLS mode: {}", state.mode)),
+        _ => {
+            return Err(AppError::new(ErrorCode::TlsModeInvalid)
+                .with_message(format!("invalid TLS mode: {}", state.mode))
+                .into())
+        }
     }
 }
 
@@ -188,20 +195,20 @@ fn get_tls_state_from_mode(mode: &TlsMode) -> TlsState {
 pub fn validate_custom_certificate(certificate: &str, private_key: &str) -> anyhow::Result<()> {
     // Parse certificate
     let pem = pem::parse(certificate.trim())
-        .map_err(|e| anyhow::anyhow!("Failed to parse certificate PEM: {}", e))?;
+        .map_err(|e| AppError::new(ErrorCode::TlsPemInvalid).with_message(format!("Failed to parse certificate PEM: {}", e)))?;
     let cert_chain = vec![rustls::pki_types::CertificateDer::from(pem.contents().to_vec())];
 
     // Parse private key
     let pem = pem::parse(private_key.trim())
-        .map_err(|e| anyhow::anyhow!("Failed to parse private key PEM: {}", e))?;
+        .map_err(|e| AppError::new(ErrorCode::TlsPemInvalid).with_message(format!("Failed to parse private key PEM: {}", e)))?;
     let private_key = rustls::pki_types::PrivateKeyDer::try_from(pem.contents().to_vec())
-        .map_err(|e| anyhow::anyhow!("Failed to parse private key: {}", e))?;
+        .map_err(|e| AppError::new(ErrorCode::TlsPemInvalid).with_message(format!("Failed to parse private key: {}", e)))?;
 
     // Use rustls to validate certificate and private key (automatically validates format, matching, etc.)
     let _server_config = rustls::ServerConfig::builder()
         .with_no_client_auth()
         .with_single_cert(cert_chain, private_key)
-        .map_err(|e| anyhow::anyhow!("Certificate and private key validation failed: {}", e))?;
+        .map_err(|e| AppError::new(ErrorCode::TlsPemInvalid).with_message(format!("Certificate and private key validation failed: {}", e)))?;
 
     info!("Custom certificate and private key validation passed");
     Ok(())
