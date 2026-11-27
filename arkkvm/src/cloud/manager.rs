@@ -25,15 +25,15 @@ use crate::config::types::CLOUD_API_URL;
 use crate::jsonrpc;
 use crate::module::rtc_response_params::OtaState;
 
-pub const PUBLIC_KEY: &str = "-----BEGIN PUBLIC KEY-----
-MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAvWvPLrqK9fvwcLPHnik2
-x73lcC9Nmv3rAain35tp9G/ULUTQeEOfQa5wT/Dlx8P61s3ZmFmvn3FopYK8CH85
-87dILdljOIXbPayeUEO/QWyLnfCqedx0hFHk7zbPNinVT1T6HFWGBKcJfvC6Slbh
-OysBeW2hzQlTRb23iz3nGiFiOSvl+fSTRV4ohicVzaNXWMA3fdbUEVW7n8JFk9F1
-80W/UfHcaC3wRrsF9bw6jBhPeT9z86hb7Kl6/JXSYjXslSfYfLZRsisFwRUTwApv
-M5VOWHvyVDm8Ks/e32smN+p4b79ktnNkMLOluier4j3kn9eU/ka95GK6Vnt98lqK
-wQIDAQAB
------END PUBLIC KEY-----";
+/// Cloud RSA public key used to encrypt the device_id for cloud registration.
+/// Not embedded in the source tree: provide your own cloud's public key at
+/// build time via the `ARKKVM_CLOUD_PUBLIC_KEY` environment variable (see README).
+pub const PUBLIC_KEY: &str = match option_env!("ARKKVM_CLOUD_PUBLIC_KEY") {
+    Some(k) if !k.is_empty() => k,
+    _ => panic!(
+        "ARKKVM_CLOUD_PUBLIC_KEY is not set: export ARKKVM_CLOUD_PUBLIC_KEY=<your cloud RSA public key PEM> when building (see README.md, \"Cloud public key\")"
+    ),
+};
 
 fn encrypt_device_id_rsa(device_id: &str) -> Result<String> {
     let pub_key = RsaPublicKey::from_public_key_pem(PUBLIC_KEY)

@@ -107,6 +107,7 @@ Firmware compilation requires artifacts from [arkkvm-system](https://github.com/
 - **Sysroot libraries** — MPI libraries from the system build (e.g. `rockit`, `rockchip_mpp`, `rga`)
 - **Opus** — prebuilt libraries at `../opus-1.5.1/lib` (`OPUS_LIB_DIR`)
 - **Web UI output** — `frontend/dist/` from [arkkvm-app-frontend](https://github.com/arkkvm/arkkvm-app-frontend)
+- **Cloud public key** — `ARKKVM_CLOUD_PUBLIC_KEY` environment variable (see below)
 
 Suggested sibling directory layout:
 
@@ -117,6 +118,25 @@ parent/
 ├── opus-1.5.1/lib/                          # OPUS_LIB_DIR
 └── rust/                                    # Rust source (stage2 toolchain)
 ```
+
+### Rust toolchain
+
+### Cloud public key
+
+This firmware does **not** embed any cloud RSA public key. When a device
+registers with a cloud service, the `device_id` is RSA-encrypted (OAEP/SHA-256)
+using the public key supplied at build time:
+
+```bash
+export ARKKVM_CLOUD_PUBLIC_KEY="$(cat /path/to/your/cloud-public-key.pem)"
+./build.sh
+```
+
+The value must be a PEM-encoded RSA public key of the cloud service the device
+will register with (typically the one you operate yourself when self-hosting).
+If the variable is unset or empty, the build fails with a reminder to provide
+it. Devices that never talk to a cloud service still build and run fine — the
+key is only used on the cloud-registration path.
 
 ### Rust toolchain
 
